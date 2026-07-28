@@ -1,4 +1,4 @@
-# Zeitstrahl /timeline
+# Zeitstrahl / timeline
 
 Python-Tool zur automatischen Erstellung von Zeitstrahlen aus einer Excel-Datei.  
 Die Ausgabe erfolgt als PNG und/oder PDF — horizontal oder vertikal.
