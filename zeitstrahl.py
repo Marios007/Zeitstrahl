@@ -12,6 +12,7 @@ matplotlib.use("Agg")  # dateibasiertes Backend, kein GUI nötig
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_agg import RendererAgg
 from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.colors import is_color_like
 from matplotlib.font_manager import FontProperties, findfont
 from matplotlib.patches import FancyBboxPatch
 
@@ -23,6 +24,7 @@ GERMAN_COLORS = {
     "weiß": "#FFFFFF", "weiss": "#FFFFFF", "braun": "#8B4513",
     "cyan": "#008B8B", "magenta": "#8B008B",
 }
+FALLBACK_COLOR = "#808080"  # für unbekannte Farbnamen
 
 # ---------------------------------------------------------------- Excel-Layout
 
@@ -57,8 +59,9 @@ MUTED = "#6b7785"
 FAINT = "#d5dbe1"
 CONNECTOR_MULTI = "#9aa5b1"
 DAY_BG = "#eef2f6"
-WICHTIG_BG = "#fff4d6"
-WICHTIG_EDGE = "#e8b931"
+WICHTIG_BG = "#fffbeb"
+WICHTIG_EDGE = "#f3dfa2"
+WICHTIG_ACCENT = "#d97706"
 
 DPI = 200
 PAGE_W, PAGE_H = 8.27, 11.69   # A4 hoch, Zoll
@@ -66,8 +69,8 @@ MARGIN_X = 0.45
 MARGIN_TOP = 0.45
 MARGIN_BOTTOM = 0.6            # Platz für Fußzeile (PDF)
 
-X_AXIS = 1.50                  # Zeitachse
-X_TIME = X_AXIS - 0.40         # rechte Kante der Uhrzeit
+X_AXIS = 1.50                  # Zeitachse (rückt bei vielen Zeitspannen-Spuren nach rechts, siehe Style)
+X_TIME = X_AXIS - 0.40         # rechte Kante der Uhrzeit (bleibt immer fest)
 X_LABEL = X_AXIS + 0.32        # linke Kante des Textes
 LABEL_W = PAGE_W - MARGIN_X - 0.1 - X_LABEL
 
@@ -77,7 +80,10 @@ SCALE_PER_H = 0.22             # Zoll pro Stunde zwischen Ereignissen
 MAX_ADV = 0.55                 # max. zeitproportionaler Abstand
 GAP_SIZE = 0.42                # Höhe einer gestauchten Lücke
 MIN_SPACE = 0.07               # Mindestabstand zwischen Textblöcken
+WICHTIG_SPACE = 0.05           # zusätzlicher Abstand rund um wichtige Boxen
 DOT_SPACING = 0.10             # Abstand mehrerer Punkte (mehrere Kategorien)
+LANE_STEP = 0.075              # Abstand der Zeitspannen-Spuren
+LANES_FREI = 2                 # so viele Spuren passen zwischen Uhrzeit und Achse
 SEP_SPACE = 0.12               # zusätzlicher Abstand nach dem Block "ohne Uhrzeit"
 
 TEXTGROESSE = {"klein": 0.9, "normal": 1.0, "groß": 1.12, "gross": 1.12}
@@ -101,10 +107,12 @@ plt.rcParams["pdf.fonttype"] = 42  # echte Schrift im PDF (durchsuchbar)
 # ---------------------------------------------------------------- Excel lesen
 
 def resolve_color(raw):
-    if raw is None:
+    """Deutscher Name, Matplotlib-Name oder Hex → Farbe; None, wenn unbekannt."""
+    s = str(raw).strip() if raw is not None else ""
+    if not s:
         return "#000000"
-    s = str(raw).strip().lower()
-    return GERMAN_COLORS.get(s, str(raw).strip())
+    color = GERMAN_COLORS.get(s.lower(), s)
+    return color if is_color_like(color) else None
 
 
 def _parse_time(val):
@@ -148,14 +156,21 @@ def load_excel(path):
     cfg = wb["Einstellungen"]
 
     # Kategorien: Name → Farbe, sichtbar ja/nein (Reihenfolge = Legende)
-    colors, visible = {}, set()
+    colors, visible, bad_colors = {}, set(), []
     for row in cfg.iter_rows(min_row=2, values_only=True):
         name = _clean(row[CFG_KAT_NAME])
         if not name:
             continue
-        colors[name] = resolve_color(row[CFG_KAT_FARBE])
+        color = resolve_color(row[CFG_KAT_FARBE])
+        if color is None:
+            bad_colors.append(f"{name} ('{_clean(row[CFG_KAT_FARBE])}')")
+            color = FALLBACK_COLOR
+        colors[name] = color
         if not _ist_nein(row[CFG_KAT_ANZEIGEN]):
             visible.add(name)
+    if bad_colors:
+        print("Hinweis: Unbekannte Farbe im Blatt 'Einstellungen' (wird grau dargestellt): "
+              + ", ".join(bad_colors))
 
     try:
         gap_hours = float(str(cfg[CFG_LUECKE].value).replace(",", "."))
@@ -203,7 +218,10 @@ def load_excel(path):
         end_has_time = _parse_time(t_end) is not None
         end = parse_cell_datetime(d_end, t_end)
         if end is not None and not end_has_time:
-            end = datetime.combine(end.date(), dtime(23, 59))  # Enddatum ohne Zeit → Ende des Tages
+            if end.date() == dt.date():
+                end = None  # Ende am selben Tag ohne Uhrzeit: keine Zeitspanne
+            else:
+                end = datetime.combine(end.date(), dtime(23, 59))  # Enddatum ohne Zeit → Ende des Tages
         if end is not None and end <= dt:
             end = end + timedelta(days=1) if implizit else None  # nur Uhrzeit Ende → über Mitternacht
 
@@ -263,7 +281,13 @@ def wrap_text(text, fp, max_w):
 
 
 class Style:
-    def __init__(self, scale):
+    def __init__(self, scale, n_lanes=0):
+        # Mehr Spuren als Platz: Achse und Text nach rechts rücken, die Uhrzeit bleibt stehen
+        shift = max(0, n_lanes - LANES_FREI) * LANE_STEP
+        self.x_axis = X_AXIS + shift
+        self.x_label = X_LABEL + shift
+        self.label_w = LABEL_W - shift
+
         self.fs_text = 8.6 * scale
         self.fs_meta = 6.9 * scale
         self.fs_time = 7.8 * scale
@@ -320,14 +344,15 @@ def _fit_line(text, fp, max_w):
     return text.rstrip() + " …"
 
 
-def _dot_xs(e):
+def _dot_xs(e, x_axis):
     k = len(e["cats"])
     spacing = DOT_SPACING * (1.25 if e["wichtig"] else 1)
-    return [X_AXIS + (j - (k - 1) / 2) * spacing for j in range(k)]
+    return [x_axis + (j - (k - 1) / 2) * spacing for j in range(k)]
 
 
 def _assign_lanes(events):
-    """Zeitspannen-Balken auf Spuren links der Achse verteilen (über alle Seiten gleich)."""
+    """Zeitspannen-Balken auf Spuren links der Achse verteilen (über alle Seiten gleich).
+    Gibt die Anzahl der benötigten Spuren zurück."""
     lane_end = []
     for e in events:
         if e["end"] is None:
@@ -341,10 +366,11 @@ def _assign_lanes(events):
             else:
                 lane_end[lane] = e["end"]
             e["lanes"].append(lane)
+    return len(lane_end)
 
 
-def _lane_x(lane):
-    return X_AXIS - DOT_SPACING - 0.14 - lane * 0.075
+def _lane_x(lane, x_axis):
+    return x_axis - DOT_SPACING - 0.14 - lane * LANE_STEP
 
 
 def _build_rows(events):
@@ -376,14 +402,14 @@ def layout(rows, st, gap_hours, first_top, page_h=None):
         e = r["e"]
         if r["kind"] == "event":
             fp = st.fp_text_bold if e["wichtig"] else st.fp_text
-            lines = wrap_text(e["text"], fp, LABEL_W) if e["text"] else []
+            lines = wrap_text(e["text"], fp, st.label_w) if e["text"] else []
             meta = " · ".join(p for p in [", ".join(e["cats"]),
                                           e["text2"],
                                           e["quelle"] and f"Quelle: {e['quelle']}"] if p)
-            meta_lines = wrap_text(meta, st.fp_meta, LABEL_W)
+            meta_lines = wrap_text(meta, st.fp_meta, st.label_w)
             block_h = max(len(lines), 1) * st.lh_text + len(meta_lines) * st.lh_meta + 0.06
         else:
-            lines = [_fit_line(f"Ende: {e['text'] or ', '.join(e['cats'])}", st.fp_end, LABEL_W)]
+            lines = [_fit_line(f"Ende: {e['text'] or ', '.join(e['cats'])}", st.fp_end, st.label_w)]
             meta_lines = []
             block_h = st.lh_text + 0.04
 
@@ -397,14 +423,17 @@ def layout(rows, st, gap_hours, first_top, page_h=None):
             dot_y = day_top + first_dot
         else:
             sep = r["timed"] and not prev["timed"]   # Übergang vom Block "ohne Uhrzeit" zu Zeilen mit Uhrzeit
+            wichtig_paar = (r["kind"] == "event" and e["wichtig"]) or (
+                prev["kind"] == "event" and prev["e"]["wichtig"])
+            space = MIN_SPACE + (WICHTIG_SPACE if wichtig_paar else 0)
             if r["timed"] and prev["timed"]:
                 dh = (r["dt"] - prev["dt"]).total_seconds() / 3600
                 is_gap = dh >= gap_hours
                 adv = GAP_SIZE if is_gap else min(dh * SCALE_PER_H, MAX_ADV)
-                dot_y = max(prev_dot + adv, page["bottom"] + MIN_SPACE + st.lh_text / 2)
+                dot_y = max(prev_dot + adv, page["bottom"] + space + st.lh_text / 2)
             else:
                 is_gap, dh = False, 0
-                dot_y = page["bottom"] + MIN_SPACE + (SEP_SPACE if sep else 0) + st.lh_text / 2
+                dot_y = page["bottom"] + space + (SEP_SPACE if sep else 0) + st.lh_text / 2
             if dot_y - st.lh_text / 2 + block_h > limit:
                 page = new_page(MARGIN_TOP)
                 page["days"].append({"y": MARGIN_TOP, "date": r["dt"].date(), "skipped": 0, "cont": True})
@@ -422,7 +451,7 @@ def layout(rows, st, gap_hours, first_top, page_h=None):
     return pages
 
 
-def _range_segments(pages):
+def _range_segments(pages, x_axis):
     """Je Seite die Balkenstücke der Zeitspannen: (y0, y1, Farbe, Lane, Start hier?, Ende hier?, Dot-x)."""
     pos = {}
     for pi, page in enumerate(pages):
@@ -437,7 +466,7 @@ def _range_segments(pages):
             e = r["e"]
             p0, y0 = pi, it["y"]
             p1, y1 = pos[(id(e), "end")]
-            for cat, lane, x_dot in zip(e["cats"], e["lanes"], _dot_xs(e)):
+            for cat, lane, x_dot in zip(e["cats"], e["lanes"], _dot_xs(e, x_axis)):
                 for p in range(p0, p1 + 1):
                     top = y0 if p == p0 else pages[p]["content_top"]
                     bottom = y1 if p == p1 else pages[p]["bottom"] + 0.08
@@ -503,7 +532,7 @@ def _draw_page(ax, page, segs, st, colors, day_counts):
         return
 
     # Achse
-    ax.plot([X_AXIS, X_AXIS], [page["content_top"], page["bottom"] + 0.1], color=FAINT, lw=2, zorder=1,
+    ax.plot([st.x_axis, st.x_axis], [page["content_top"], page["bottom"] + 0.1], color=FAINT, lw=2, zorder=1,
             solid_capstyle="round")
 
     # Trennlinie nach dem Block "ohne Uhrzeit"
@@ -515,8 +544,8 @@ def _draw_page(ax, page, segs, st, colors, day_counts):
         y0, y1 = g["y0"] + 0.1, g["y1"] - 0.1
         if y1 <= y0:
             continue
-        ax.plot([X_AXIS, X_AXIS], [y0, y1], color="white", lw=3, zorder=1.5)
-        ax.plot([X_AXIS, X_AXIS], [y0, y1], color=MUTED, lw=1, ls=(0, (1.5, 2.5)), zorder=1.6)
+        ax.plot([st.x_axis, st.x_axis], [y0, y1], color="white", lw=3, zorder=1.5)
+        ax.plot([st.x_axis, st.x_axis], [y0, y1], color=MUTED, lw=1, ls=(0, (1.5, 2.5)), zorder=1.6)
         ax.text(X_TIME, (y0 + y1) / 2, _gap_str(g["hours"]), fontsize=st.fs_meta, color=MUTED,
                 ha="right", va="center", style="italic")
 
@@ -539,7 +568,7 @@ def _draw_page(ax, page, segs, st, colors, day_counts):
 
     # Zeitspannen: Klammer links der Achse – Querstrich zum Startpunkt, Balken, Querstrich zum Endring
     for y0, y1, cat, lane, has_start, has_end, x_dot in segs:
-        xb = _lane_x(lane)
+        xb = _lane_x(lane, st.x_axis)
         color = colors[cat]
         ax.plot([xb, xb], [y0, y1], color=color, lw=2.4, alpha=0.6, solid_capstyle="butt", zorder=2)
         for y, here in ((y0, has_start), (y1, has_end)):
@@ -552,7 +581,7 @@ def _draw_page(ax, page, segs, st, colors, day_counts):
     for i in items:
         r, e = i["row"], i["row"]["e"]
         y, top = i["y"], i["top"]
-        xs = _dot_xs(e)
+        xs = _dot_xs(e, st.x_axis)
         x_conn = xs[-1] + 0.07
 
         # Ohne Uhrzeit: Raute statt Punkt, Zeitangabe grau und kursiv
@@ -563,28 +592,37 @@ def _draw_page(ax, page, segs, st, colors, day_counts):
         if r["kind"] == "end":
             for x, cat in zip(xs, e["cats"]):
                 ax.plot(x, y, marker, ms=6 * size, mfc="white", mec=colors[cat], mew=1.6, zorder=4)
-            ax.plot([x_conn, X_LABEL - 0.04], [y, y], color=CONNECTOR_MULTI, lw=0.8, ls=(0, (2, 2)), zorder=3)
+            ax.plot([x_conn, st.x_label - 0.04], [y, y], color=CONNECTOR_MULTI, lw=0.8, ls=(0, (2, 2)), zorder=3)
             ax.text(X_TIME, y, _end_time_str(e), fontsize=st.fs_time, color=MUTED, ha="right", va="center",
                     fontweight="semibold", style=time_style, zorder=4)
-            ax.text(X_LABEL, y, i["lines"][0], fontproperties=st.fp_end, color=MUTED, va="center", zorder=4)
+            ax.text(st.x_label,y, i["lines"][0], fontproperties=st.fp_end, color=MUTED, va="center", zorder=4)
             continue
 
+        box_x = st.x_label - 0.11
         if e["wichtig"]:
-            ax.add_patch(FancyBboxPatch((X_LABEL - 0.1, top - 0.04), PAGE_W - MARGIN_X - X_LABEL + 0.05,
-                                        i["h"] + 0.02, boxstyle="round,pad=0,rounding_size=0.06",
-                                        fc=WICHTIG_BG, ec=WICHTIG_EDGE, lw=0.8, zorder=2))
+            box_y, box_h = top - 0.04, i["h"] + 0.02
+            box = FancyBboxPatch((box_x, box_y), PAGE_W - MARGIN_X - box_x - 0.05, box_h,
+                                 boxstyle="round,pad=0,rounding_size=0.04",
+                                 fc=WICHTIG_BG, ec=WICHTIG_EDGE, lw=0.5, zorder=2)
+            ax.add_patch(box)
+            bar = FancyBboxPatch((box_x, box_y), 0.035, box_h, boxstyle="square,pad=0",
+                                 fc=WICHTIG_ACCENT, ec="none", zorder=2.1)
+            ax.add_patch(bar)
+            bar.set_clip_path(box)
         for j, (x, cat) in enumerate(zip(xs, e["cats"])):
             ax.plot(x, y, marker, ms=(9 if e["wichtig"] else 6.5) * size, color=colors[cat],
                     mec="white", mew=1.3, zorder=4 + j * 0.01)
         conn_color = colors[e["cats"][0]] if len(xs) == 1 else CONNECTOR_MULTI
-        ax.plot([x_conn, X_LABEL - 0.04], [y, y], color=conn_color, lw=0.8, alpha=0.6, zorder=3)
+        conn_end = box_x - 0.02 if e["wichtig"] else st.x_label - 0.04
+        if conn_end > x_conn:
+            ax.plot([x_conn, conn_end], [y, y], color=conn_color, lw=0.8, alpha=0.6, zorder=3)
         ax.text(X_TIME, y, _time_str(e), fontsize=st.fs_time, color=INK if e["has_time"] else MUTED,
                 ha="right", va="center", fontweight="semibold", style=time_style, zorder=4, linespacing=1.1)
         if i["lines"]:
-            ax.text(X_LABEL, top, "\n".join(i["lines"]), fontproperties=st.fp_text_bold if e["wichtig"]
+            ax.text(st.x_label,top, "\n".join(i["lines"]), fontproperties=st.fp_text_bold if e["wichtig"]
                     else st.fp_text, color=INK, va="top", linespacing=1.32, zorder=4)
         if i["meta"]:
-            ax.text(X_LABEL, top + max(len(i["lines"]), 1) * st.lh_text + 0.01, "\n".join(i["meta"]),
+            ax.text(st.x_label,top + max(len(i["lines"]), 1) * st.lh_text + 0.01, "\n".join(i["meta"]),
                     fontproperties=st.fp_meta, color=MUTED, va="top", linespacing=1.35, zorder=4)
 
 
@@ -601,13 +639,12 @@ def _day_counts(events):
 
 
 def _prepare(events, colors, settings, page_h):
-    st = Style(settings["scale"])
+    st = Style(settings["scale"], _assign_lanes(events))
     legend = _legend_rows(_used_categories(events, colors), st)
-    _assign_lanes(events)
     pages = layout(_build_rows(events), st, settings["gap_hours"], _header_height(legend), page_h=page_h)
     for p in pages:
         p["content_top"] = p["days"][0]["y"] + DAY_H if p["days"] else p["items"][0]["top"]
-    return st, legend, pages, _range_segments(pages)
+    return st, legend, pages, _range_segments(pages, st.x_axis)
 
 
 def save_png(events, colors, settings, path):
