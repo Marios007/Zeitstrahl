@@ -549,11 +549,11 @@ def _draw_page(ax, page, segs, st, colors, day_counts):
         ax.text(X_TIME, (y0 + y1) / 2, _gap_str(g["hours"]), fontsize=st.fs_meta, color=MUTED,
                 ha="right", va="center", style="italic")
 
-    # Tageskopfzeilen
+    # Tageskopfzeilen (Hintergrund über den Zeitspannen-Balken, damit das Datum lesbar bleibt)
     for d in page["days"]:
         y = d["y"]
         ax.add_patch(FancyBboxPatch((MARGIN_X - 0.1, y), PAGE_W - 2 * MARGIN_X + 0.2, DAY_H,
-                                    boxstyle="round,pad=0,rounding_size=0.05", fc=DAY_BG, ec="none", zorder=2))
+                                    boxstyle="round,pad=0,rounding_size=0.05", fc=DAY_BG, ec="none", zorder=2.5))
         label = f"{WOCHENTAGE[d['date'].weekday()]}, {d['date']:%d.%m.%Y}"
         if d["cont"]:
             label += "  (Fortsetzung)"
