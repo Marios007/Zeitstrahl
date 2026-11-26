@@ -1,12 +1,19 @@
+"""Zeitstrahl als vertikale Chronik aus einer Excel-Datei (PNG und/oder A4-PDF).
+
+Aufruf:  python zeitstrahl.py [Datei.xlsx]      (Standard: Zeitstrahl.xlsx)
+"""
+import os
 import sys
-import re
 from datetime import datetime, timedelta, time as dtime
 
 import openpyxl
 import matplotlib
 matplotlib.use("Agg")  # dateibasiertes Backend, kein GUI nötig
 import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
+from matplotlib.backends.backend_agg import RendererAgg
+from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.font_manager import FontProperties, findfont
+from matplotlib.patches import FancyBboxPatch
 
 # Deutsche Farbnamen → Hex
 GERMAN_COLORS = {
@@ -17,409 +24,636 @@ GERMAN_COLORS = {
     "cyan": "#008B8B", "magenta": "#8B008B",
 }
 
-DPI = 150
-FIGURE_HEIGHT_IN = 10  # Höhe horizontal / Breite vertikal
+# ---------------------------------------------------------------- Excel-Layout
+
+# Blatt Zeitstrahl_1 (0-basiert). Spalte B (Wochentag) ist nur eine Excel-Formel.
+COL_DATUM = 0               # A
+COL_UHRZEIT = 2             # C
+COL_DATUM_ENDE = 3          # D
+COL_UHRZEIT_ENDE = 4        # E
+COL_QUELLE = 5              # F
+COL_KATEGORIEN = (6, 7, 8)  # G, H, I  (Kategorie 1–3)
+COL_TEXT1 = 9               # J
+COL_TEXT2 = 10              # K
+COL_WICHTIG = 11            # L
+COL_BEMERKUNG = 12          # M (wird nicht angezeigt)
+N_COLS = 13
+
+# Blatt Einstellungen
+CFG_LUECKE = "B2"                                        # Lücken stauchen ab (Stunden)
+CFG_KAT_NAME, CFG_KAT_FARBE, CFG_KAT_ANZEIGEN = 2, 3, 4  # Spalten C, D, E (0-basiert)
+CFG_START_DATUM, CFG_START_ZEIT = "F2", "G2"
+CFG_ENDE_DATUM, CFG_ENDE_ZEIT = "H2", "I2"
+CFG_TEXTGROESSE = "J2"
+CFG_NAME = "K2"
+CFG_DATEITYP = "L2"
+
+# ---------------------------------------------------------------- Gestaltung
+
+WOCHENTAGE = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
+
+INK = "#1f2933"
+MUTED = "#6b7785"
+FAINT = "#d5dbe1"
+CONNECTOR_MULTI = "#9aa5b1"
+DAY_BG = "#eef2f6"
+WICHTIG_BG = "#fff4d6"
+WICHTIG_EDGE = "#e8b931"
+
+DPI = 200
+PAGE_W, PAGE_H = 8.27, 11.69   # A4 hoch, Zoll
+MARGIN_X = 0.45
+MARGIN_TOP = 0.45
+MARGIN_BOTTOM = 0.6            # Platz für Fußzeile (PDF)
+
+X_AXIS = 1.50                  # Zeitachse
+X_TIME = X_AXIS - 0.40         # rechte Kante der Uhrzeit
+X_LABEL = X_AXIS + 0.32        # linke Kante des Textes
+LABEL_W = PAGE_W - MARGIN_X - 0.1 - X_LABEL
+
+DAY_H = 0.28                   # Höhe Tageskopfzeile
+DAY_GAP = 0.22                 # Abstand vor neuer Tageskopfzeile
+SCALE_PER_H = 0.22             # Zoll pro Stunde zwischen Ereignissen
+MAX_ADV = 0.55                 # max. zeitproportionaler Abstand
+GAP_SIZE = 0.42                # Höhe einer gestauchten Lücke
+MIN_SPACE = 0.07               # Mindestabstand zwischen Textblöcken
+DOT_SPACING = 0.10             # Abstand mehrerer Punkte (mehrere Kategorien)
+SEP_SPACE = 0.12               # zusätzlicher Abstand nach dem Block "ohne Uhrzeit"
+
+TEXTGROESSE = {"klein": 0.9, "normal": 1.0, "groß": 1.12, "gross": 1.12}
 
 
-def parse_interval(val):
-    # Formate: "1h", "30min", "1d", reine Zahl = Minuten
-    if val is None:
-        return timedelta(hours=1)
-    s = str(val).strip().lower()
-    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(h|min|m|d|)?", s)
-    if not m:
-        return timedelta(hours=1)
-    num = float(m.group(1))
-    unit = m.group(2)
-    if unit == "d":
-        return timedelta(days=num)
-    if unit in ("h", ""):
-        return timedelta(hours=num)
-    return timedelta(minutes=num)
+def _pick_font():
+    for name in ("Segoe UI", "Arial", "DejaVu Sans"):
+        try:
+            findfont(name, fallback_to_default=False)
+            return name
+        except ValueError:
+            continue
+    return "DejaVu Sans"
 
+
+FONT = _pick_font()
+plt.rcParams["font.family"] = [FONT, "DejaVu Sans"]
+plt.rcParams["pdf.fonttype"] = 42  # echte Schrift im PDF (durchsuchbar)
+
+
+# ---------------------------------------------------------------- Excel lesen
 
 def resolve_color(raw):
     if raw is None:
         return "#000000"
     s = str(raw).strip().lower()
-    if s in GERMAN_COLORS:
-        return GERMAN_COLORS[s]
-    return raw
+    return GERMAN_COLORS.get(s, str(raw).strip())
+
+
+def _parse_time(val):
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.time()
+    if isinstance(val, dtime):
+        return val
+    s = str(val).strip()
+    for fmt in ("%H:%M", "%H:%M:%S"):
+        try:
+            return datetime.strptime(s, fmt).time()
+        except ValueError:
+            pass
+    return None
 
 
 def parse_cell_datetime(date_val, time_val):
-    # Kombiniert Datums- und Zeitzelle; Excel liefert Zeiten manchmal als datetime
-    if date_val is None:
+    # Kombiniert Datums- und Zeitzelle; ohne Uhrzeit → 00:00
+    if not isinstance(date_val, datetime):
         return None
-    if isinstance(date_val, datetime):
-        base = date_val.date()
-    else:
-        return None
-    if time_val is None:
-        t = dtime(0, 0)
-    elif isinstance(time_val, str):
-        t = datetime.strptime(time_val.strip(), "%H:%M").time()
-    elif isinstance(time_val, datetime):
-        t = time_val.time()
-    else:
-        t = time_val
-    return datetime.combine(base, t)
+    return datetime.combine(date_val.date(), _parse_time(time_val) or dtime(0, 0))
+
+
+def _ist_ja(val):
+    return val is not None and str(val).strip().lower() == "ja"
+
+
+def _ist_nein(val):
+    return val is not None and str(val).strip().lower() == "nein"
+
+
+def _clean(val):
+    return " ".join(str(val).split()) if val is not None else ""
 
 
 def load_excel(path):
-    wb = openpyxl.load_workbook(path)
-    ws = wb['Zeitstrahl_1']
-    ws_cfg = wb['Einstellungen']
+    wb = openpyxl.load_workbook(path, data_only=True)
+    ws = wb["Zeitstrahl_1"]
+    cfg = wb["Einstellungen"]
 
-    # Einstellungen-Blatt: B2=Intervall, G2/H2=Startdatum/-zeit, I2/J2=Enddatum/-zeit,
-    # K2=Uhrzeit-Label, L2=Schriftgröße, M2=Projektname, N2=Ausrichtung, O2=Dateityp, P2=Label-Seite
-    interval = parse_interval(ws_cfg["B2"].value)
-    date_range = (
-        parse_cell_datetime(ws_cfg["G2"].value, ws_cfg["H2"].value),
-        parse_cell_datetime(ws_cfg["I2"].value, ws_cfg["J2"].value),
-    )
-    show_time_in_label = str(ws_cfg["K2"].value).strip().lower() == "ja" if ws_cfg["K2"].value is not None else False
-    font_offset = {"klein": -2, "groß": 2, "gross": 2}.get(
-        str(ws_cfg["L2"].value).strip().lower() if ws_cfg["L2"].value is not None else "", 0
-    )
-    project_name = str(ws_cfg["M2"].value).strip() if ws_cfg["M2"].value is not None else ""
-    orientation = str(ws_cfg["N2"].value).strip().lower() if ws_cfg["N2"].value is not None else "beide"
-    file_format = str(ws_cfg["O2"].value).strip().lower() if ws_cfg["O2"].value is not None else "beide"
-    stem_side = str(ws_cfg["P2"].value).strip().lower() if ws_cfg["P2"].value is not None else "beides"
+    # Kategorien: Name → Farbe, sichtbar ja/nein (Reihenfolge = Legende)
+    colors, visible = {}, set()
+    for row in cfg.iter_rows(min_row=2, values_only=True):
+        name = _clean(row[CFG_KAT_NAME])
+        if not name:
+            continue
+        colors[name] = resolve_color(row[CFG_KAT_FARBE])
+        if not _ist_nein(row[CFG_KAT_ANZEIGEN]):
+            visible.add(name)
 
-    # Kategorien aus Einstellungen: C (Name), D (Farbe), E (Sichtbar), F (Stem-Länge)
-    color_map = {}
-    visible_cats = set()
-    stem_map = {}
-    for row in ws_cfg.iter_rows(min_row=2, values_only=True):
-        cat_key = row[2]  # Spalte C
-        if cat_key is not None:
-            key = str(cat_key).strip()
-            color_map[key] = resolve_color(row[3])  # D
-            if row[4] is None or str(row[4]).strip().lower() != "nein":  # E
-                visible_cats.add(key)
-            stem_map[key] = float(row[5]) if row[5] is not None else 2.5  # F
+    try:
+        gap_hours = float(str(cfg[CFG_LUECKE].value).replace(",", "."))
+    except (TypeError, ValueError):
+        gap_hours = 6.0
+    settings = {
+        "gap_hours": gap_hours,
+        "start": parse_cell_datetime(cfg[CFG_START_DATUM].value, cfg[CFG_START_ZEIT].value),
+        "end": parse_cell_datetime(cfg[CFG_ENDE_DATUM].value, cfg[CFG_ENDE_ZEIT].value),
+        "scale": TEXTGROESSE.get(_clean(cfg[CFG_TEXTGROESSE].value).lower(), 1.0),
+        "project": _clean(cfg[CFG_NAME].value),
+        "file_format": _clean(cfg[CFG_DATEITYP].value).lower() or "beides",
+    }
+    # Enddatum ohne Uhrzeit: ganzer Tag einschließen
+    if settings["end"] is not None and cfg[CFG_ENDE_ZEIT].value is None:
+        settings["end"] += timedelta(days=1) - timedelta(seconds=1)
 
-    # Zeitspannen (Flächen): Zeilen wo C+D ein End-Datum/-Zeit enthalten
-    ranges = []
+    events, undefiniert = [], set()
     for row in ws.iter_rows(min_row=2, values_only=True):
-        datum, uhrzeit, datum_ende, uhrzeit_ende, _quelle, kategorie = row[:6]
-        if datum is None or not isinstance(datum, datetime):
-            continue
-        if datum_ende is None or not isinstance(datum_ende, datetime):
-            continue
-        start_dt = parse_cell_datetime(datum, uhrzeit)
-        end_dt = parse_cell_datetime(datum_ende, uhrzeit_ende)
-        if start_dt is None or end_dt is None or end_dt <= start_dt:
-            continue
-        cat_str = str(kategorie).strip() if kategorie is not None else ""
-        ranges.append({"start": start_dt, "end": end_dt, "color": color_map.get(cat_str, "#888888")})
-
-    # Events aus Zeitstrahl_1: A=Datum, B=Uhrzeit, C=Datum Ende, D=Uhrzeit Ende,
-    # E=Quelle, F=Kategorie, G=Text1, H=Text2, I=Wichtig
-    events = []
-    for row in ws.iter_rows(min_row=2, values_only=True):
-        datum, uhrzeit, _datum_ende, _uhrzeit_ende, quelle, kategorie, text, zusatztext, wichtig_val = row[:9]
-
-        if datum is None or not isinstance(datum, datetime):
+        row = list(row) + [None] * (N_COLS - len(row))
+        datum = row[COL_DATUM]
+        if not isinstance(datum, datetime):
             continue
 
-        if uhrzeit is not None:
-            if isinstance(uhrzeit, str):
-                t = datetime.strptime(uhrzeit.strip(), "%H:%M").time()
-            elif isinstance(uhrzeit, datetime):
-                t = uhrzeit.time()
-            else:
-                t = uhrzeit
-        else:
-            t = dtime(0, 0)
-
-        dt = datetime.combine(datum.date(), t)
-        cat_str = str(kategorie).strip() if kategorie is not None else ""
-        if cat_str not in visible_cats:
+        # Kategorien aus bis zu 3 Spalten; "A+B" in einer Zelle wird ebenfalls getrennt
+        names = []
+        for c in COL_KATEGORIEN:
+            for part in _clean(row[c]).split("+"):
+                part = part.strip()
+                if part and part not in names:
+                    names.append(part)
+        undefiniert.update(n for n in names if n not in colors)
+        cats = [n for n in names if n in visible]
+        if not cats:
             continue
 
-        label = "_".join(str(p) for p in [quelle, kategorie, text, zusatztext] if p is not None)
-        if show_time_in_label:
-            label = f"{label} ({dt.strftime('%H:%M')})"
-        wichtig = str(wichtig_val).strip().lower() == "ja" if wichtig_val is not None else False
+        dt = parse_cell_datetime(datum, row[COL_UHRZEIT])
+        if settings["start"] and dt < settings["start"] or settings["end"] and dt > settings["end"]:
+            continue
+
+        d_end, t_end = row[COL_DATUM_ENDE], row[COL_UHRZEIT_ENDE]
+        implizit = d_end is None and t_end is not None
+        if implizit:
+            d_end = datum
+        end_has_time = _parse_time(t_end) is not None
+        end = parse_cell_datetime(d_end, t_end)
+        if end is not None and not end_has_time:
+            end = datetime.combine(end.date(), dtime(23, 59))  # Enddatum ohne Zeit → Ende des Tages
+        if end is not None and end <= dt:
+            end = end + timedelta(days=1) if implizit else None  # nur Uhrzeit Ende → über Mitternacht
 
         events.append({
             "dt": dt,
-            "label": label,
-            "color": color_map.get(cat_str, "#000000"),
-            "stem": stem_map.get(cat_str, 2.5),
-            "wichtig": wichtig,
+            "end": end,
+            "end_has_time": end_has_time,
+            "has_time": _parse_time(row[COL_UHRZEIT]) is not None,
+            "cats": cats,
+            "text": _clean(row[COL_TEXT1]),
+            "text2": _clean(row[COL_TEXT2]),
+            "quelle": _clean(row[COL_QUELLE]),
+            "wichtig": _ist_ja(row[COL_WICHTIG]),
         })
 
+    if undefiniert:
+        print("Hinweis: Kategorien ohne Eintrag im Blatt 'Einstellungen' (werden nicht angezeigt): "
+              + ", ".join(sorted(undefiniert)))
     events.sort(key=lambda e: e["dt"])
-    return events, interval, date_range, font_offset, project_name, orientation, file_format, stem_side, ranges
+    return events, colors, settings
 
 
-def _snap_to_interval(dt, interval):
-    sec = int(interval.total_seconds())
-    if sec >= 86400:
-        return datetime.combine(dt.date(), dtime(0, 0))
-    elapsed = dt.hour * 3600 + dt.minute * 60 + dt.second
-    snapped = (elapsed // sec) * sec
-    return datetime.combine(dt.date(), dtime(snapped // 3600, (snapped % 3600) // 60))
+# ---------------------------------------------------------------- Text messen / umbrechen
+
+_RENDERER = RendererAgg(10, 10, 72)  # 72 dpi → Breite in Punkt
+_WIDTH_CACHE = {}
 
 
-def _tick_positions(t_min, t_max, tick_interval):
-    positions = []
-    td = _snap_to_interval(t_min, tick_interval)
-    while td <= t_max + tick_interval:
-        positions.append(td)
-        td += tick_interval
-    return positions
+def _text_width(s, fp):
+    key = (s, fp.get_size_in_points(), fp.get_weight())
+    w = _WIDTH_CACHE.get(key)
+    if w is None:
+        w = _RENDERER.get_text_width_height_descent(s, fp, ismath=False)[0] / 72
+        _WIDTH_CACHE[key] = w
+    return w
 
 
-def _apply_date_range(events, date_range):
-    start_dt, end_dt = date_range
-    if start_dt is not None:
-        events = [e for e in events if e["dt"] >= start_dt]
-    if end_dt is not None:
-        events = [e for e in events if e["dt"] <= end_dt]
-    return events
+def wrap_text(text, fp, max_w):
+    lines, cur = [], ""
+    for word in text.split():
+        cand = f"{cur} {word}" if cur else word
+        if _text_width(cand, fp) <= max_w:
+            cur = cand
+            continue
+        if cur:
+            lines.append(cur)
+        while _text_width(word, fp) > max_w:  # überlanges Wort hart trennen
+            k = len(word) - 1
+            while k > 1 and _text_width(word[:k], fp) > max_w:
+                k -= 1
+            lines.append(word[:k])
+            word = word[k:]
+        cur = word
+    if cur:
+        lines.append(cur)
+    return lines
 
 
-def _wichtig_style(wichtig, font_offset=0):
-    # Visuelle Parameter: wichtige Events sind voller und größer
-    return {
-        "lw": 2.0 if wichtig else 1.2,
-        "alpha": 0.4,
-        "fsize": (9 if wichtig else 7) + font_offset,
-    }
+class Style:
+    def __init__(self, scale):
+        self.fs_text = 8.6 * scale
+        self.fs_meta = 6.9 * scale
+        self.fs_time = 7.8 * scale
+        self.fs_day = 9.5 * scale
+        self.fs_day_meta = 7.5 * scale
+        self.lh_text = self.fs_text * 1.32 / 72
+        self.lh_meta = self.fs_meta * 1.35 / 72
+        self.fp_text = FontProperties(family=FONT, size=self.fs_text)
+        self.fp_text_bold = FontProperties(family=FONT, size=self.fs_text, weight="bold")
+        self.fp_meta = FontProperties(family=FONT, size=self.fs_meta)
+        self.fp_legend = FontProperties(family=FONT, size=7 * scale)
+        self.fp_end = FontProperties(family=FONT, size=self.fs_meta * 1.1, style="italic")
 
 
-def build_figure(events, interval, date_range=(None, None), font_offset=0, project_name="", stem_side="beides", ranges=None):
-    if not events:
-        print("Keine Ereignisse gefunden.")
-        sys.exit(1)
+# ---------------------------------------------------------------- Layout
 
-    events = _apply_date_range(events, date_range)
-    if not events:
-        print("Keine Ereignisse im angegebenen Zeitraum gefunden.")
-        sys.exit(1)
+OHNE_ZEIT = "ohne\nZeitangabe"   # zweizeilig, damit es nicht in den linken Seitenrand ragt
 
-    start_dt, end_dt = date_range
-    t_min = start_dt if start_dt is not None else events[0]["dt"]
-    t_max = end_dt if end_dt is not None else events[-1]["dt"]
-    total_seconds = max((t_max - t_min).total_seconds(), 60)
 
-    tick_interval = timedelta(hours=1) if interval == timedelta(days=1) else interval
-    num_ticks = int(total_seconds / tick_interval.total_seconds()) + 2
-
-    # Breite: basiert auf Tick-Anzahl, nicht Event-Anzahl
-    fig_width_in = max(1000, num_ticks * 80) / DPI
-    max_stem = max(ev.get("stem", 2.5) for ev in events)
-    y_margin = max_stem + 1.5
-    padding = tick_interval * 0.8
-
-    fig, ax = plt.subplots(figsize=(fig_width_in, FIGURE_HEIGHT_IN))
-    ax.set_xlim(t_min - padding, t_max + padding)
-    ax.set_ylim(-y_margin, y_margin)
-    ax.axis("off")
-
-    AXIS_COLOR = "#2c3e50"
-    TICK_COLOR = "#7f8c8d"
-    GRID_COLOR = "#ecf0f1"
-
-    tick_positions = _tick_positions(t_min, t_max, tick_interval)
-
-    for td in tick_positions:
-        x = mdates.date2num(td)
-        ax.vlines(x, -y_margin, y_margin, color=GRID_COLOR, linewidth=0.5, zorder=0)
-
-    ax.axhline(0, color=AXIS_COLOR, linewidth=2, zorder=1)
-    ax.annotate("", xy=(mdates.date2num(t_max + padding * 0.9), 0),
-                xytext=(mdates.date2num(t_max + padding * 0.5), 0),
-                arrowprops=dict(arrowstyle="->", color=AXIS_COLOR, lw=1.5))
-
-    for td in tick_positions:
-        x = mdates.date2num(td)
-        ax.vlines(x, -0.25, 0.25, color=TICK_COLOR, linewidth=1.5, zorder=2)
-        # Datum unterhalb, Uhrzeit oberhalb der Achse
-        ax.text(x, -0.35, td.strftime("%d.%m.%Y"), ha="center", va="top",
-                fontsize=7, color="#000000", rotation=90)
-        if not (td.hour == 0 and td.minute == 0 and td.second == 0):
-            ax.text(x, 0.35, td.strftime("%H:%M"), ha="center", va="bottom",
-                    fontsize=7, color="#000000", rotation=90)
-
-    for r in (ranges or []):
-        x1, x2 = mdates.date2num(r["start"]), mdates.date2num(r["end"])
-        ax.fill_between([x1, x2], [-6, -6], [6, 6], color=r["color"], alpha=0.2, zorder=0.5)
-
-    for i, ev in enumerate(events):
-        x = mdates.date2num(ev["dt"])
-        color = ev["color"]
-        stem_length = ev.get("stem", 2.5)
-        if stem_side == "oben":
-            sign = 1
-        elif stem_side == "unten":
-            sign = -1
+def _time_str(e):
+    if not e["has_time"]:
+        s = OHNE_ZEIT
+        if e["end"] is not None:
+            bis = []
+            if e["end"].date() != e["dt"].date():
+                bis.append(e["end"].strftime("%d.%m."))
+            if e["end_has_time"]:
+                bis.append(e["end"].strftime("%H:%M"))
+            if bis:
+                s += "\nbis " + " ".join(bis)
+        return s
+    s = e["dt"].strftime("%H:%M")
+    if e["end"] is not None:
+        if e["end"].date() == e["dt"].date():
+            s += "–" + e["end"].strftime("%H:%M")
         else:
-            sign = 1 if i % 2 == 0 else -1
-        wichtig = ev.get("wichtig", False)
-        style = _wichtig_style(wichtig, font_offset)
-
-        ax.plot(x, 0, "o", color=color, markersize=6, zorder=3)
-        y_end = sign * stem_length
-        ax.plot([x, x], [0, y_end], color=color, linewidth=style["lw"],
-                alpha=style["alpha"], zorder=2)
-        if wichtig:
-            ax.plot(x, y_end, "*", color=color, markersize=14, zorder=4)
-
-        text_offset = 0.4 if wichtig else 0.15
-        y_text = y_end + sign * text_offset
-        va = "bottom" if sign > 0 else "top"
-        text_kwargs = dict(ha="center", va=va, fontsize=style["fsize"],
-                           color=color, rotation=90, fontweight="bold")
-        if wichtig:
-            text_kwargs["bbox"] = dict(boxstyle="round,pad=0.3", facecolor="white",
-                                       edgecolor=color, linewidth=1.2, alpha=0.9)
-        ax.text(x, y_text, ev["label"], **text_kwargs)
-
-    meta = f"Projekt: {project_name}  |  Intervall: {_interval_str(interval)}  |  Erstellt: {datetime.now().strftime('%d.%m.%Y %H:%M')}"
-    fig.text(0.01, 0.01, meta, fontsize=6, color="#aaaaaa", va="bottom")
-    fig.patch.set_facecolor("white")
-    ax.set_facecolor("white")
-    plt.tight_layout(pad=0.5)
-    return fig
+            s += " –\n" + e["end"].strftime("%d.%m. %H:%M" if e["end_has_time"] else "%d.%m.")
+    return s
 
 
-def build_figure_vertical(events, interval, date_range=(None, None), font_offset=0, project_name="", stem_side="beides", ranges=None):
-    if not events:
-        print("Keine Ereignisse gefunden.")
-        sys.exit(1)
+def _end_time_str(e):
+    return e["end"].strftime("%H:%M") if e["end_has_time"] else OHNE_ZEIT
 
-    events = _apply_date_range(events, date_range)
-    if not events:
-        print("Keine Ereignisse im angegebenen Zeitraum gefunden.")
-        sys.exit(1)
 
-    start_dt, end_dt = date_range
-    t_min = start_dt if start_dt is not None else events[0]["dt"]
-    t_max = end_dt if end_dt is not None else events[-1]["dt"]
-    total_seconds = max((t_max - t_min).total_seconds(), 60)
+def _gap_str(hours):
+    return f"{hours:.0f} Std." if hours < 48 else f"{hours / 24:.0f} Tage"
 
-    tick_interval = timedelta(hours=1) if interval == timedelta(days=1) else interval
-    num_ticks = int(total_seconds / tick_interval.total_seconds()) + 2
 
-    fig_height_in = max(1000, num_ticks * 80) / DPI
-    fig_width_in = FIGURE_HEIGHT_IN
-    max_stem = max(ev.get("stem", 2.5) for ev in events)
-    x_margin = max_stem + 2.5
-    padding = tick_interval * 0.8
+def _fit_line(text, fp, max_w):
+    if _text_width(text, fp) <= max_w:
+        return text
+    while text and _text_width(text + " …", fp) > max_w:
+        text = text[:-1]
+    return text.rstrip() + " …"
 
-    fig, ax = plt.subplots(figsize=(fig_width_in, fig_height_in))
-    ax.set_xlim(-x_margin, x_margin)
-    # Y-Achse invertiert: ältestes oben, neuestes unten
-    ax.set_ylim(mdates.date2num(t_max + padding), mdates.date2num(t_min - padding))
-    ax.axis("off")
 
-    AXIS_COLOR = "#2c3e50"
-    TICK_COLOR = "#7f8c8d"
-    GRID_COLOR = "#ecf0f1"
+def _dot_xs(e):
+    k = len(e["cats"])
+    spacing = DOT_SPACING * (1.25 if e["wichtig"] else 1)
+    return [X_AXIS + (j - (k - 1) / 2) * spacing for j in range(k)]
 
-    tick_positions = _tick_positions(t_min, t_max, tick_interval)
 
-    for td in tick_positions:
-        y = mdates.date2num(td)
-        ax.hlines(y, -x_margin, x_margin, color=GRID_COLOR, linewidth=0.5, zorder=0)
+def _assign_lanes(events):
+    """Zeitspannen-Balken auf Spuren links der Achse verteilen (über alle Seiten gleich)."""
+    lane_end = []
+    for e in events:
+        if e["end"] is None:
+            continue
+        e["lanes"] = []
+        for _ in e["cats"]:
+            lane = next((k for k, t in enumerate(lane_end) if t <= e["dt"] and k not in e["lanes"]), None)
+            if lane is None:
+                lane = len(lane_end)
+                lane_end.append(e["end"])
+            else:
+                lane_end[lane] = e["end"]
+            e["lanes"].append(lane)
 
-    ax.axvline(0, color=AXIS_COLOR, linewidth=2, zorder=1)
-    ax.annotate("", xy=(0, mdates.date2num(t_max + padding * 0.9)),
-                xytext=(0, mdates.date2num(t_max + padding * 0.5)),
-                arrowprops=dict(arrowstyle="->", color=AXIS_COLOR, lw=1.5))
 
-    for td in tick_positions:
-        y = mdates.date2num(td)
-        ax.hlines(y, -0.25, 0.25, color=TICK_COLOR, linewidth=1.5, zorder=2)
-        # Datum links, Uhrzeit rechts der Achse
-        ax.text(-0.35, y, td.strftime("%d.%m.%Y"), ha="right", va="center",
-                fontsize=7, color="#000000", rotation=0)
-        if not (td.hour == 0 and td.minute == 0 and td.second == 0):
-            ax.text(0.35, y, td.strftime("%H:%M"), ha="left", va="center",
-                    fontsize=7, color="#000000", rotation=0)
+def _lane_x(lane):
+    return X_AXIS - DOT_SPACING - 0.14 - lane * 0.075
 
-    for r in (ranges or []):
-        y1, y2 = mdates.date2num(r["start"]), mdates.date2num(r["end"])
-        ax.fill_betweenx([y1, y2], [-6, -6], [6, 6], color=r["color"], alpha=0.2, zorder=0.5)
 
-    for i, ev in enumerate(events):
-        y = mdates.date2num(ev["dt"])
-        color = ev["color"]
-        stem_length = ev.get("stem", 2.5)
-        if stem_side == "oben":
-            sign = 1
-        elif stem_side == "unten":
-            sign = -1
+def _build_rows(events):
+    """Ereignisse plus je Zeitspanne eine Ende-Zeile. Pro Tag zuerst der Block ohne Uhrzeit,
+    danach chronologisch (Ende vor Start bei gleicher Zeit)."""
+    rows = [{"kind": "event", "e": e, "dt": e["dt"], "timed": e["has_time"]} for e in events]
+    rows += [{"kind": "end", "e": e, "dt": e["end"], "timed": e["end_has_time"]}
+             for e in events if e["end"] is not None]
+    rows.sort(key=lambda r: (r["dt"].date(), r["timed"], r["dt"], r["kind"] == "event"))
+    return rows
+
+
+def layout(rows, st, gap_hours, first_top, page_h=None):
+    """Verteilt die Zeilen auf Seiten (page_h=None → eine durchgehende Seite).
+    Alle y-Werte in Zoll von oben."""
+    pages = []
+
+    def new_page(top):
+        p = {"items": [], "days": [], "gaps": [], "seps": [], "bottom": top}
+        pages.append(p)
+        return p
+
+    limit = page_h - MARGIN_BOTTOM if page_h else float("inf")
+    page = new_page(first_top)
+    first_dot = DAY_H + 0.14 + st.lh_text / 2
+    prev = prev_dot = None
+
+    for r in rows:
+        e = r["e"]
+        if r["kind"] == "event":
+            fp = st.fp_text_bold if e["wichtig"] else st.fp_text
+            lines = wrap_text(e["text"], fp, LABEL_W) if e["text"] else []
+            meta = " · ".join(p for p in [", ".join(e["cats"]),
+                                          e["text2"],
+                                          e["quelle"] and f"Quelle: {e['quelle']}"] if p)
+            meta_lines = wrap_text(meta, st.fp_meta, LABEL_W)
+            block_h = max(len(lines), 1) * st.lh_text + len(meta_lines) * st.lh_meta + 0.06
         else:
-            sign = 1 if i % 2 == 0 else -1
-        wichtig = ev.get("wichtig", False)
-        style = _wichtig_style(wichtig, font_offset)
+            lines = [_fit_line(f"Ende: {e['text'] or ', '.join(e['cats'])}", st.fp_end, LABEL_W)]
+            meta_lines = []
+            block_h = st.lh_text + 0.04
 
-        ax.plot(0, y, "o", color=color, markersize=6, zorder=3)
-        x_end = sign * stem_length
-        ax.plot([0, x_end], [y, y], color=color, linewidth=style["lw"],
-                alpha=style["alpha"], zorder=2)
-        if wichtig:
-            ax.plot(x_end, y, "*", color=color, markersize=14, zorder=4)
+        if prev is None or r["dt"].date() != prev["dt"].date():
+            day_top = page["bottom"] + (DAY_GAP if page["items"] else 0)
+            if day_top + first_dot - st.lh_text / 2 + block_h > limit:
+                page = new_page(MARGIN_TOP)
+                day_top = MARGIN_TOP
+            skipped = (r["dt"].date() - prev["dt"].date()).days - 1 if prev else 0
+            page["days"].append({"y": day_top, "date": r["dt"].date(), "skipped": skipped, "cont": False})
+            dot_y = day_top + first_dot
+        else:
+            sep = r["timed"] and not prev["timed"]   # Übergang vom Block "ohne Uhrzeit" zu Zeilen mit Uhrzeit
+            if r["timed"] and prev["timed"]:
+                dh = (r["dt"] - prev["dt"]).total_seconds() / 3600
+                is_gap = dh >= gap_hours
+                adv = GAP_SIZE if is_gap else min(dh * SCALE_PER_H, MAX_ADV)
+                dot_y = max(prev_dot + adv, page["bottom"] + MIN_SPACE + st.lh_text / 2)
+            else:
+                is_gap, dh = False, 0
+                dot_y = page["bottom"] + MIN_SPACE + (SEP_SPACE if sep else 0) + st.lh_text / 2
+            if dot_y - st.lh_text / 2 + block_h > limit:
+                page = new_page(MARGIN_TOP)
+                page["days"].append({"y": MARGIN_TOP, "date": r["dt"].date(), "skipped": 0, "cont": True})
+                dot_y = MARGIN_TOP + first_dot
+            elif is_gap:
+                page["gaps"].append({"y0": prev_dot, "y1": dot_y, "hours": dh})
+            elif sep:
+                page["seps"].append((page["bottom"] + dot_y - st.lh_text / 2) / 2)
 
-        text_offset = 0.4 if wichtig else 0.15
-        x_text = x_end + sign * text_offset
-        ha = "left" if sign > 0 else "right"
-        text_kwargs = dict(ha=ha, va="center", fontsize=style["fsize"],
-                           color=color, fontweight="bold")
-        if wichtig:
-            text_kwargs["bbox"] = dict(boxstyle="round,pad=0.3", facecolor="white",
-                                       edgecolor=color, linewidth=1.2, alpha=0.9)
-        ax.text(x_text, y, ev["label"], **text_kwargs)
+        top = dot_y - st.lh_text / 2
+        page["items"].append({"row": r, "y": dot_y, "top": top, "h": block_h,
+                              "lines": lines, "meta": meta_lines})
+        page["bottom"] = top + block_h
+        prev, prev_dot = r, dot_y
+    return pages
 
-    meta = f"Projekt: {project_name}  |  Intervall: {_interval_str(interval)}  |  Erstellt: {datetime.now().strftime('%d.%m.%Y %H:%M')}"
-    fig.text(0.01, 0.01, meta, fontsize=6, color="#aaaaaa", va="bottom")
+
+def _range_segments(pages):
+    """Je Seite die Balkenstücke der Zeitspannen: (y0, y1, Farbe, Lane, Start hier?, Ende hier?, Dot-x)."""
+    pos = {}
+    for pi, page in enumerate(pages):
+        for it in page["items"]:
+            pos[(id(it["row"]["e"]), it["row"]["kind"])] = (pi, it["y"])
+    segs = [[] for _ in pages]
+    for pi, page in enumerate(pages):
+        for it in page["items"]:
+            r = it["row"]
+            if r["kind"] != "event" or r["e"]["end"] is None:
+                continue
+            e = r["e"]
+            p0, y0 = pi, it["y"]
+            p1, y1 = pos[(id(e), "end")]
+            for cat, lane, x_dot in zip(e["cats"], e["lanes"], _dot_xs(e)):
+                for p in range(p0, p1 + 1):
+                    top = y0 if p == p0 else pages[p]["content_top"]
+                    bottom = y1 if p == p1 else pages[p]["bottom"] + 0.08
+                    segs[p].append((top, bottom, cat, lane, p == p0, p == p1, x_dot))
+    return segs
+
+
+def _legend_rows(cats, st):
+    rows, x, y = [], MARGIN_X, 0.0
+    for c in cats:
+        w = 0.2 + _text_width(c, st.fp_legend) + 0.18
+        if x + w > PAGE_W - MARGIN_X and x > MARGIN_X:
+            x, y = MARGIN_X, y + 0.18
+        rows.append((x, y, c))
+        x += w
+    return rows, y
+
+
+# ---------------------------------------------------------------- Zeichnen
+
+def _new_figure(height):
+    fig = plt.figure(figsize=(PAGE_W, height))
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_xlim(0, PAGE_W)
+    ax.set_ylim(height, 0)
+    ax.axis("off")
     fig.patch.set_facecolor("white")
-    ax.set_facecolor("white")
-    plt.tight_layout(pad=0.5)
-    return fig
+    return fig, ax
 
 
-def _interval_str(td):
-    total = int(td.total_seconds())
-    if total % 86400 == 0:
-        return f"{total // 86400}d"
-    if total % 3600 == 0:
-        return f"{total // 3600}h"
-    return f"{total // 60}min"
+def _draw_header(ax, st, settings, events, colors, legend):
+    title = settings["project"] or "Zeitstrahl"
+    ax.text(MARGIN_X, MARGIN_TOP + 0.12, title, fontsize=17 * (st.fs_text / 8.6), fontweight="bold",
+            color=INK, va="baseline")
+    sub = (f"{events[0]['dt']:%d.%m.%Y} – {events[-1]['dt']:%d.%m.%Y}   ·   {len(events)} Ereignisse   ·   "
+           f"erstellt {datetime.now():%d.%m.%Y %H:%M}")
+    ax.text(MARGIN_X, MARGIN_TOP + 0.36, sub, fontsize=8, color=MUTED, va="baseline")
+    rows, last_y = legend
+    y0 = MARGIN_TOP + 0.6
+    for x, y, c in rows:
+        ax.plot(x + 0.05, y0 + y, "o", ms=6, color=colors[c])
+        ax.text(x + 0.14, y0 + y, c, fontproperties=st.fp_legend, color=INK, va="center")
+    line_y = y0 + last_y + 0.2
+    ax.plot([MARGIN_X, PAGE_W - MARGIN_X], [line_y, line_y], color=FAINT, lw=0.8)
+    return line_y + 0.18  # Beginn des Inhalts
+
+
+def _header_height(legend):
+    return MARGIN_TOP + 0.6 + legend[1] + 0.38
+
+
+def _draw_footer(ax, settings, page_no, n_pages, height):
+    y = height - 0.32
+    ax.plot([MARGIN_X, PAGE_W - MARGIN_X], [y - 0.14, y - 0.14], color=FAINT, lw=0.6)
+    ax.text(MARGIN_X, y, settings["project"] or "Zeitstrahl", fontsize=7, color=MUTED, va="center")
+    ax.text(PAGE_W - MARGIN_X, y, f"Seite {page_no} / {n_pages}", fontsize=7, color=MUTED,
+            va="center", ha="right")
+
+
+def _draw_page(ax, page, segs, st, colors, day_counts):
+    items = page["items"]
+    if not items:
+        return
+
+    # Achse
+    ax.plot([X_AXIS, X_AXIS], [page["content_top"], page["bottom"] + 0.1], color=FAINT, lw=2, zorder=1,
+            solid_capstyle="round")
+
+    # Trennlinie nach dem Block "ohne Uhrzeit"
+    for y in page["seps"]:
+        ax.plot([MARGIN_X, PAGE_W - MARGIN_X], [y, y], color="#c3ccd5", lw=0.7, ls=(0, (3, 3)), zorder=1.2)
+
+    # gestauchte Lücken
+    for g in page["gaps"]:
+        y0, y1 = g["y0"] + 0.1, g["y1"] - 0.1
+        if y1 <= y0:
+            continue
+        ax.plot([X_AXIS, X_AXIS], [y0, y1], color="white", lw=3, zorder=1.5)
+        ax.plot([X_AXIS, X_AXIS], [y0, y1], color=MUTED, lw=1, ls=(0, (1.5, 2.5)), zorder=1.6)
+        ax.text(X_TIME, (y0 + y1) / 2, _gap_str(g["hours"]), fontsize=st.fs_meta, color=MUTED,
+                ha="right", va="center", style="italic")
+
+    # Tageskopfzeilen
+    for d in page["days"]:
+        y = d["y"]
+        ax.add_patch(FancyBboxPatch((MARGIN_X - 0.1, y), PAGE_W - 2 * MARGIN_X + 0.2, DAY_H,
+                                    boxstyle="round,pad=0,rounding_size=0.05", fc=DAY_BG, ec="none", zorder=2))
+        label = f"{WOCHENTAGE[d['date'].weekday()]}, {d['date']:%d.%m.%Y}"
+        if d["cont"]:
+            label += "  (Fortsetzung)"
+        ax.text(MARGIN_X + 0.08, y + DAY_H / 2, label, fontsize=st.fs_day, fontweight="bold", color=INK,
+                va="center", zorder=3)
+        n = day_counts.get(d["date"], 0)
+        parts = [f"{n} Ereignis{'se' if n != 1 else ''}"] if n else []
+        if d["skipped"] > 0:
+            parts.append(f"{d['skipped']} Tag{'e' if d['skipped'] != 1 else ''} ohne Einträge davor")
+        ax.text(PAGE_W - MARGIN_X - 0.08, y + DAY_H / 2, "  ·  ".join(parts), fontsize=st.fs_day_meta,
+                color=MUTED, va="center", ha="right", zorder=3)
+
+    # Zeitspannen: Klammer links der Achse – Querstrich zum Startpunkt, Balken, Querstrich zum Endring
+    for y0, y1, cat, lane, has_start, has_end, x_dot in segs:
+        xb = _lane_x(lane)
+        color = colors[cat]
+        ax.plot([xb, xb], [y0, y1], color=color, lw=2.4, alpha=0.6, solid_capstyle="butt", zorder=2)
+        for y, here in ((y0, has_start), (y1, has_end)):
+            if here:
+                ax.plot([xb, x_dot - 0.04], [y, y], color=color, lw=1.2, alpha=0.6, zorder=2)
+        if not has_end:  # läuft auf der nächsten Seite weiter
+            ax.plot(xb, y1, marker="v", ms=4, color=color, alpha=0.8, zorder=2)
+
+    # Zeilen
+    for i in items:
+        r, e = i["row"], i["row"]["e"]
+        y, top = i["y"], i["top"]
+        xs = _dot_xs(e)
+        x_conn = xs[-1] + 0.07
+
+        # Ohne Uhrzeit: Raute statt Punkt, Zeitangabe grau und kursiv
+        marker = "o" if r["timed"] else "D"
+        size = 1.0 if r["timed"] else 1.05
+        time_style = "normal" if r["timed"] else "italic"
+
+        if r["kind"] == "end":
+            for x, cat in zip(xs, e["cats"]):
+                ax.plot(x, y, marker, ms=6 * size, mfc="white", mec=colors[cat], mew=1.6, zorder=4)
+            ax.plot([x_conn, X_LABEL - 0.04], [y, y], color=CONNECTOR_MULTI, lw=0.8, ls=(0, (2, 2)), zorder=3)
+            ax.text(X_TIME, y, _end_time_str(e), fontsize=st.fs_time, color=MUTED, ha="right", va="center",
+                    fontweight="semibold", style=time_style, zorder=4)
+            ax.text(X_LABEL, y, i["lines"][0], fontproperties=st.fp_end, color=MUTED, va="center", zorder=4)
+            continue
+
+        if e["wichtig"]:
+            ax.add_patch(FancyBboxPatch((X_LABEL - 0.1, top - 0.04), PAGE_W - MARGIN_X - X_LABEL + 0.05,
+                                        i["h"] + 0.02, boxstyle="round,pad=0,rounding_size=0.06",
+                                        fc=WICHTIG_BG, ec=WICHTIG_EDGE, lw=0.8, zorder=2))
+        for j, (x, cat) in enumerate(zip(xs, e["cats"])):
+            ax.plot(x, y, marker, ms=(9 if e["wichtig"] else 6.5) * size, color=colors[cat],
+                    mec="white", mew=1.3, zorder=4 + j * 0.01)
+        conn_color = colors[e["cats"][0]] if len(xs) == 1 else CONNECTOR_MULTI
+        ax.plot([x_conn, X_LABEL - 0.04], [y, y], color=conn_color, lw=0.8, alpha=0.6, zorder=3)
+        ax.text(X_TIME, y, _time_str(e), fontsize=st.fs_time, color=INK if e["has_time"] else MUTED,
+                ha="right", va="center", fontweight="semibold", style=time_style, zorder=4, linespacing=1.1)
+        if i["lines"]:
+            ax.text(X_LABEL, top, "\n".join(i["lines"]), fontproperties=st.fp_text_bold if e["wichtig"]
+                    else st.fp_text, color=INK, va="top", linespacing=1.32, zorder=4)
+        if i["meta"]:
+            ax.text(X_LABEL, top + max(len(i["lines"]), 1) * st.lh_text + 0.01, "\n".join(i["meta"]),
+                    fontproperties=st.fp_meta, color=MUTED, va="top", linespacing=1.35, zorder=4)
+
+
+def _used_categories(events, colors):
+    used = {c for e in events for c in e["cats"]}
+    return [c for c in colors if c in used]
+
+
+def _day_counts(events):
+    counts = {}
+    for e in events:
+        counts[e["dt"].date()] = counts.get(e["dt"].date(), 0) + 1
+    return counts
+
+
+def _prepare(events, colors, settings, page_h):
+    st = Style(settings["scale"])
+    legend = _legend_rows(_used_categories(events, colors), st)
+    _assign_lanes(events)
+    pages = layout(_build_rows(events), st, settings["gap_hours"], _header_height(legend), page_h=page_h)
+    for p in pages:
+        p["content_top"] = p["days"][0]["y"] + DAY_H if p["days"] else p["items"][0]["top"]
+    return st, legend, pages, _range_segments(pages)
+
+
+def save_png(events, colors, settings, path):
+    st, legend, pages, segs = _prepare(events, colors, settings, None)
+    page = pages[0]
+    height = page["bottom"] + 0.5
+    fig, ax = _new_figure(height)
+    _draw_header(ax, st, settings, events, colors, legend)
+    _draw_page(ax, page, segs[0], st, colors, _day_counts(events))
+    fig.savefig(path, dpi=DPI, facecolor="white")
+    plt.close(fig)
+
+
+def save_pdf(events, colors, settings, path):
+    st, legend, pages, segs = _prepare(events, colors, settings, PAGE_H)
+    counts = _day_counts(events)
+    with PdfPages(path) as pdf:
+        for n, page in enumerate(pages, start=1):
+            fig, ax = _new_figure(PAGE_H)
+            if n == 1:
+                _draw_header(ax, st, settings, events, colors, legend)
+            _draw_page(ax, page, segs[n - 1], st, colors, counts)
+            _draw_footer(ax, settings, n, len(pages), PAGE_H)
+            pdf.savefig(fig, facecolor="white")
+            plt.close(fig)
+    return len(pages)
 
 
 def main():
-    import os
-    path = "Zeitstrahl.xlsx"
-    events, interval, date_range, font_offset, project_name, orientation, file_format, stem_side, ranges = load_excel(path)
-    print(f"{len(events)} Ereignisse geladen, {len(ranges)} Zeitspannen, Intervall: {interval}")
+    path = sys.argv[1] if len(sys.argv) > 1 else "Zeitstrahl.xlsx"
+    events, colors, settings = load_excel(path)
+    if not events:
+        print("Keine Ereignisse gefunden (Zeitraum und Kategorien in 'Einstellungen' prüfen).")
+        sys.exit(1)
+    print(f"{len(events)} Ereignisse geladen, {sum(1 for e in events if e['end'])} Zeitspannen")
 
     os.makedirs("output", exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    suffix = _interval_str(interval)
-
-    figures = []
+    base = os.path.join("output", f"{datetime.now():%Y%m%d_%H%M%S}_Zeitstrahl")
+    fmt = settings["file_format"]
     beide = {"beide", "beides"}
-    if orientation in {"horizontal"} | beide:
-        figures.append((build_figure(events, interval, date_range, font_offset, project_name, stem_side, ranges), f"Zeitstrahl_{suffix}"))
-    if orientation in {"vertikal"} | beide:
-        figures.append((build_figure_vertical(events, interval, date_range, font_offset, project_name, stem_side, ranges), f"Zeitstrahl_vertikal_{suffix}"))
-
-    for fig, name in figures:
-        base = os.path.join("output", f"{ts}_{name}")
-        if file_format in {"png"} | beide:
-            fig.savefig(f"{base}.png", dpi=DPI, bbox_inches="tight", facecolor="white")
-            print(f"PNG gespeichert: {base}.png")
-        if file_format in {"pdf"} | beide:
-            fig.savefig(f"{base}.pdf", bbox_inches="tight", facecolor="white")
-            print(f"PDF gespeichert: {base}.pdf")
-        plt.close(fig)
+    if fmt in {"png"} | beide:
+        save_png(events, colors, settings, f"{base}.png")
+        print(f"PNG gespeichert: {base}.png")
+    if fmt in {"pdf"} | beide:
+        n = save_pdf(events, colors, settings, f"{base}.pdf")
+        print(f"PDF gespeichert: {base}.pdf ({n} Seiten)")
 
 
 if __name__ == "__main__":

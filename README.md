@@ -1,27 +1,30 @@
 # Zeitstrahl / timeline
 
-Python-Tool zur automatischen Erstellung von Zeitstrahlen aus einer Excel-Datei.  
-Die Ausgabe erfolgt als PNG und/oder PDF — horizontal oder vertikal.
+Python-Tool zur automatischen Erstellung einer Chronik (vertikaler Zeitstrahl) aus einer Excel-Datei.  
+Die Ausgabe erfolgt als PNG (eine durchgehende Bahn) und/oder PDF (A4-Seiten).
 
-Python tool for automatically generating timelines from an Excel file.  
-Output is PNG and/or PDF — horizontal or vertical.
+Python tool for automatically generating a chronicle (vertical timeline) from an Excel file.  
+Output is PNG (one continuous strip) and/or PDF (A4 pages).
 
 ---
 
 ## Screenshots
 
-**Horizontal:**  
-![Zeitstrahl horizontal](pictures/Zeitstrahl_horizontal.png)
+Die mitgelieferte `Zeitstrahl.xlsx` enthält eine **frei erfundene** Beispiel-Chronik (Kunstraub aus einem fiktiven Museum, ca. 200 Einträge). Alle Personen, Orte und Ereignisse sind ausgedacht.  
+The included `Zeitstrahl.xlsx` contains a **fictional** example chronicle (art theft from a made-up museum, about 200 entries). All people, places and events are invented.
 
-**Vertikal / Vertical:**  
-![Zeitstrahl vertikal](pictures/Zeitstrahl_vertikal.png)
+**Seite 1 / Page 1** — Titel, Legende, gestauchte Lücken / title, legend, compressed gaps:  
+![Zeitstrahl Seite 1](pictures/Zeitstrahl_Chronik_Seite1.png)
+
+**Dichter Tag / Busy day** — Zeitspannen mit Klammern, Block „ohne Zeitangabe“, mehrere Personen, wichtige Ereignisse / ranges with brackets, untimed block, several people, important events:  
+![Zeitstrahl Tattag](pictures/Zeitstrahl_Chronik_Tattag.png)
 
 ---
 
 ## Voraussetzungen / Prerequisites
 
 ```
-pip install openpyxl matplotlib
+pip install openpyxl matplotlib numpy
 ```
 
 Eigenständige `.exe` (kein Python nötig) / Standalone `.exe` (no Python required):
@@ -35,10 +38,28 @@ pyinstaller --onefile --hidden-import matplotlib.backends.backend_agg --hidden-i
 ## Verwendung / Usage
 
 1. `Zeitstrahl.xlsx` befüllen (siehe Struktur unten) / Fill in `Zeitstrahl.xlsx` (see structure below)
-2. `zeitstrahl.py` oder / or `zeitstrahl.exe` ausführen / run
-3. Ausgabe im Ordner / Output in folder `output/`
+2. `zeitstrahl.py` oder / or `zeitstrahl.exe` ausführen / run  
+   Optional mit Pfad zur Excel-Datei / optionally with path to the Excel file: `python zeitstrahl.py MeineDatei.xlsx`
+3. Ausgabe im Ordner / Output in folder `output/`: `YYYYMMDD_HHMMSS_Zeitstrahl.png` / `.pdf`
 
-Dateiname / Filename: `YYYYMMDD_HHMMSS_Zeitstrahl_<Intervall>.png`
+---
+
+## Darstellung / Layout
+
+- Ein Ereignis pro Zeile: links die Uhrzeit, auf der Achse ein farbiger Punkt je Kategorie, rechts der Text und darunter klein Kategorie · Text 2 · Quelle.  
+  One event per row: time on the left, one colored dot per category on the axis, text on the right with category · text 2 · source below.
+- Jeder Tag beginnt mit einer Kopfzeile (`Mittwoch, 15.07.2026 – 56 Ereignisse`).  
+  Each day starts with a header row.
+- Ereignisse ohne Uhrzeit stehen als eigener Block direkt unter der Tageskopfzeile: „ohne Zeitangabe“ statt Uhrzeit, Raute statt Punkt, gestrichelte Linie zu den Ereignissen mit Uhrzeit.  
+  Events without time form a block right below the day header ("ohne Zeitangabe", diamond instead of dot, dashed separator).
+- Lange Lücken zwischen Ereignissen werden gestaucht und gestrichelt mit Dauer angezeigt (z. B. `18 Std.`).  
+  Long gaps are compressed and shown dashed with their duration.
+- Zeitspannen (Ende gesetzt): Das Ende erscheint als eigene Zeile an der richtigen Stelle („Ende: …“, hohler Ring auf der Achse, Uhrzeit links). Eine farbige Klammer links der Achse verbindet Start und Ende, je Kategorie eine. Über Seitenumbrüche läuft sie mit ▼ weiter.  
+  Time ranges: the end gets its own row at the right position (hollow ring, end time). A colored bracket left of the axis connects start and end, one per category; it continues across page breaks (▼).
+- Wichtige Ereignisse: gelb hinterlegt, fett, größere Punkte.  
+  Important events: yellow background, bold text, larger dots.
+- PDF: A4 hoch, Seitenumbruch nur zwischen Ereignissen, Tageskopfzeile mit „(Fortsetzung)“ auf Folgeseiten, Fußzeile mit Seitenzahl.  
+  PDF: A4 portrait, page breaks only between events, day header repeated with "(Fortsetzung)", footer with page number.
 
 ---
 
@@ -46,72 +67,48 @@ Dateiname / Filename: `YYYYMMDD_HHMMSS_Zeitstrahl_<Intervall>.png`
 
 Die Datei benötigt zwei Tabellenblätter / The file requires two sheets:
 
-- **`Zeitstrahl_1`** — Ereignisse und Zeitspannen / Events and time ranges
+- **`Zeitstrahl_1`** — Ereignisse / Events
 - **`Einstellungen`** — Kategorien und Einstellungen / Categories and settings
 
----
-
-### Blatt `Zeitstrahl_1` — Spalten / Columns A–I (ab Zeile / from row 2)
+### Blatt `Zeitstrahl_1` — Spalten / Columns A–M (ab Zeile / from row 2)
 
 | Spalte / Column | Inhalt / Content |
 |--------|--------|
-| A | Startdatum / Start date |
-| B | Startuhrzeit / Start time |
-| C | Enddatum / End date (optional — fills a colored range if set) |
-| D | Enduhrzeit / End time |
-| E | Quelle / Source |
-| F | Kategorie / Category (must be defined in `Einstellungen` column C) |
-| G | Text |
-| H | Zusatztext / Additional text |
-| I | Wichtig / Important (`Ja` / `Nein`) |
+| A | Datum / Date |
+| B | Wochentag / Weekday (Formel, nur Anzeige / formula, display only) |
+| C | Uhrzeit / Time (optional) |
+| D | Datum Ende / End date (optional) |
+| E | Uhrzeit Ende / End time (optional — ohne Datum Ende gilt der Starttag / without end date the start day is used) |
+| F | Quelle / Source |
+| G | Kategorie 1 / Category 1 |
+| H | Kategorie 2 / Category 2 (optional) |
+| I | Kategorie 3 / Category 3 (optional) |
+| J | Text 1 |
+| K | Text 2 / Additional text (z. B. Ort) |
+| L | Wichtig / Important (`Ja` / `Nein`) |
+| M | Bemerkung / Remark (wird nicht angezeigt / not displayed) |
 
-Das Label eines Events setzt sich zusammen aus / Event label is built from: `Quelle_Kategorie_Text_Zusatztext`
+Kategorien müssen im Blatt `Einstellungen` (Spalte C) stehen. Ein Ereignis wird angezeigt, wenn mindestens eine seiner Kategorien sichtbar ist; es bekommt einen Punkt pro sichtbarer Kategorie.  
+Categories must be listed in `Einstellungen` column C. An event is shown if at least one of its categories is visible; it gets one dot per visible category.
 
-Wenn Spalten C+D gesetzt sind, wird eine **farbige Zeitspanne** (Fläche) im Hintergrund gezeichnet statt eines einzelnen Ereignis-Markers / If columns C+D are set, a **colored time range** (filled area) is drawn in the background instead of a single event marker.
-
----
-
-### Blatt `Einstellungen` — Kategorien / Categories (Spalten / Columns C–F, ab Zeile / from row 2)
+### Blatt `Einstellungen` — Kategorien / Categories (Spalten / Columns C–E, ab Zeile / from row 2)
 
 | Spalte / Column | Inhalt / Content |
 |--------|--------|
 | C | Kategoriename / Category name |
 | D | Farbe / Color (german: `rot`, `blau`, … or hex code) |
-| E | Sichtbar / Visible (`Ja` / `Nein`) |
-| F | Stem-Länge / Stem length (number, default: `2.5`) |
-
----
+| E | Anzeigen / Visible (`Ja` / `Nein`) |
 
 ### Blatt `Einstellungen` — Einstellungen / Settings
 
 | Zelle / Cell | Inhalt / Content |
 |-------|--------|
-| B2 | Tick-Intervall / Tick interval (`1h`, `30min`, `1d`, …) |
-| G2 / H2 | Startdatum / Startzeit — Start date / time (empty = all data) |
-| I2 / J2 | Enddatum / Endzeit — End date / time (empty = all data) |
-| K2 | Uhrzeit im Label anzeigen / Show time in label (`Ja` / `Nein`) |
-| L2 | Schriftgröße / Font size (`klein` / `small`, `normal`, `groß` / `large`) |
-| M2 | Projektname / Project name |
-| N2 | Ausrichtung / Orientation (`horizontal`, `vertikal`, `beides` / `both`) |
-| O2 | Dateiformat / File format (`png`, `pdf`, `beides` / `both`) |
-| P2 | Label-Seite / Stem side (`oben`, `unten`, `beides`) |
-
----
-
-## Hervorhebung wichtiger Events / Highlighting Important Events
-
-Events mit `Ja` in Spalte I / Events with `Ja` in column I:
-- Stern-Symbol am Ende des Stems / Star symbol at the stem tip
-- Fetterer, größerer Label-Text / Bold, larger label text
-- Rahmen um den Label-Text / Box around the label text
-
----
-
-## Zeitspannen / Time Ranges
-
-Zeilen mit einem gesetzten Enddatum (Spalte C) werden als **farbige Fläche** im Hintergrund des Zeitstrahls dargestellt. Die Farbe richtet sich nach der Kategorie. Zeilen ohne Enddatum werden als normale Ereignis-Marker gezeichnet.
-
-Rows with an end date (column C) are rendered as a **colored background area** on the timeline. The color is taken from the category. Rows without an end date are drawn as regular event markers.
+| B2 | Lücken stauchen ab (Std.) / Compress gaps from (hours), Standard / default `6` |
+| F2 / G2 | Startdatum / Startzeit — Start date / time (leer = alle / empty = all) |
+| H2 / I2 | Enddatum / Endzeit — End date / time (leer = alle; Enddatum ohne Zeit schließt den ganzen Tag ein / end date without time includes the whole day) |
+| J2 | Textgröße / Font size (`klein`, `normal`, `groß`) |
+| K2 | Zeitstrahl-Name / Title |
+| L2 | Dateityp / File format (`png`, `pdf`, `beides`) |
 
 ---
 
