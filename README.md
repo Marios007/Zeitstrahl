@@ -117,3 +117,11 @@ Categories must be listed in `Einstellungen` column C. An event is shown if at l
 `schwarz`, `rot`, `grün`, `blau`, `gelb`, `orange`, `lila`, `violett`, `pink`, `rosa`, `grau`, `braun`, `cyan`, `magenta`, `weiß`
 
 Alternativ / Alternatively: beliebiger Hex-Code / any hex code (e.g. `#FF5733`)
+
+---
+
+## Lizenz / License
+
+Dieses Projekt steht unter der MIT-Lizenz – es darf frei verwendet, verändert und weitergegeben werden, auch kommerziell. Details siehe [LICENSE](LICENSE).
+
+This project is licensed under the MIT License – free to use, modify and distribute, including commercially. See [LICENSE](LICENSE) for details.
