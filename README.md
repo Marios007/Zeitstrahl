@@ -42,6 +42,10 @@ pyinstaller --onefile --hidden-import matplotlib.backends.backend_agg --hidden-i
    Optional mit Pfad zur Excel-Datei / optionally with path to the Excel file: `python zeitstrahl.py MeineDatei.xlsx`
 3. Ausgabe im Ordner / Output in folder `output/`: `YYYYMMDD_HHMMSS_Zeitstrahl.png` / `.pdf`
 
+Version anzeigen / Show version: `zeitstrahl.exe --version` (bzw. / or `python zeitstrahl.py --version`).  
+Die Version steht außerdem in der Kopfzeile von PNG/PDF, in der PDF-Fußzeile und in den Datei-Metadaten.  
+The version is also shown in the PNG/PDF header, the PDF footer and the file metadata.
+
 ---
 
 ## Darstellung / Layout

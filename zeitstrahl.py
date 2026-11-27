@@ -1,7 +1,10 @@
 """Zeitstrahl als vertikale Chronik aus einer Excel-Datei (PNG und/oder A4-PDF).
 
 Aufruf:  python zeitstrahl.py [Datei.xlsx]      (Standard: Zeitstrahl.xlsx)
+         python zeitstrahl.py --version
 """
+__version__ = "1.1"   # bei jeder neuen Version hier hochzählen (MAJOR.MINOR)
+
 import os
 import sys
 from datetime import datetime, timedelta, time as dtime
@@ -87,6 +90,8 @@ LANES_FREI = 2                 # so viele Spuren passen zwischen Uhrzeit und Ach
 SEP_SPACE = 0.12               # zusätzlicher Abstand nach dem Block "ohne Uhrzeit"
 
 TEXTGROESSE = {"klein": 0.9, "normal": 1.0, "groß": 1.12, "gross": 1.12}
+
+PROGRAMM = f"Zeitstrahl v{__version__}"
 
 
 def _pick_font():
@@ -502,7 +507,7 @@ def _draw_header(ax, st, settings, events, colors, legend):
     ax.text(MARGIN_X, MARGIN_TOP + 0.12, title, fontsize=17 * (st.fs_text / 8.6), fontweight="bold",
             color=INK, va="baseline")
     sub = (f"{events[0]['dt']:%d.%m.%Y} – {events[-1]['dt']:%d.%m.%Y}   ·   {len(events)} Ereignisse   ·   "
-           f"erstellt {datetime.now():%d.%m.%Y %H:%M}")
+           f"erstellt {datetime.now():%d.%m.%Y %H:%M} mit {PROGRAMM}")
     ax.text(MARGIN_X, MARGIN_TOP + 0.36, sub, fontsize=8, color=MUTED, va="baseline")
     rows, last_y = legend
     y0 = MARGIN_TOP + 0.6
@@ -522,7 +527,7 @@ def _draw_footer(ax, settings, page_no, n_pages, height):
     y = height - 0.32
     ax.plot([MARGIN_X, PAGE_W - MARGIN_X], [y - 0.14, y - 0.14], color=FAINT, lw=0.6)
     ax.text(MARGIN_X, y, settings["project"] or "Zeitstrahl", fontsize=7, color=MUTED, va="center")
-    ax.text(PAGE_W - MARGIN_X, y, f"Seite {page_no} / {n_pages}", fontsize=7, color=MUTED,
+    ax.text(PAGE_W - MARGIN_X, y, f"{PROGRAMM}   ·   Seite {page_no} / {n_pages}", fontsize=7, color=MUTED,
             va="center", ha="right")
 
 
@@ -654,14 +659,15 @@ def save_png(events, colors, settings, path):
     fig, ax = _new_figure(height)
     _draw_header(ax, st, settings, events, colors, legend)
     _draw_page(ax, page, segs[0], st, colors, _day_counts(events))
-    fig.savefig(path, dpi=DPI, facecolor="white")
+    fig.savefig(path, dpi=DPI, facecolor="white",
+                metadata={"Software": PROGRAMM, "Title": settings["project"] or "Zeitstrahl"})
     plt.close(fig)
 
 
 def save_pdf(events, colors, settings, path):
     st, legend, pages, segs = _prepare(events, colors, settings, PAGE_H)
     counts = _day_counts(events)
-    with PdfPages(path) as pdf:
+    with PdfPages(path, metadata={"Creator": PROGRAMM, "Title": settings["project"] or "Zeitstrahl"}) as pdf:
         for n, page in enumerate(pages, start=1):
             fig, ax = _new_figure(PAGE_H)
             if n == 1:
@@ -674,6 +680,9 @@ def save_pdf(events, colors, settings, path):
 
 
 def main():
+    print(PROGRAMM)
+    if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-v", "-V"):
+        return
     path = sys.argv[1] if len(sys.argv) > 1 else "Zeitstrahl.xlsx"
     events, colors, settings = load_excel(path)
     if not events:
