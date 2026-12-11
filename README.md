@@ -39,12 +39,41 @@ pyinstaller --onefile --hidden-import matplotlib.backends.backend_agg --hidden-i
 
 1. `Zeitstrahl.xlsx` befüllen (siehe Struktur unten) / Fill in `Zeitstrahl.xlsx` (see structure below)
 2. `zeitstrahl.py` oder / or `zeitstrahl.exe` ausführen / run  
-   Optional mit Pfad zur Excel-Datei / optionally with path to the Excel file: `python zeitstrahl.py MeineDatei.xlsx`
-3. Ausgabe im Ordner / Output in folder `output/`: `YYYYMMDD_HHMMSS_Zeitstrahl.png` / `.pdf`
+   Ohne Angabe wird `Zeitstrahl.xlsx` im Ordner des Programms gelesen / without a path, `Zeitstrahl.xlsx` next to the program is used.  
+   Optional mit Pfad zur Excel-Datei / optionally with path to the Excel file: `python zeitstrahl.py MeineDatei.xlsx`  
+   Per Doppelklick gestartet bleibt das Fenster am Ende offen, bis Enter gedrückt wird / when started by double-click, the window stays open until Enter is pressed.
+3. Ausgabe im Ordner `output/` neben der Excel-Datei / Output in folder `output/` next to the Excel file: `YYYYMMDD_HHMMSS_Zeitstrahl.png` / `.pdf`
 
 Version anzeigen / Show version: `zeitstrahl.exe --version` (bzw. / or `python zeitstrahl.py --version`).  
 Die Version steht außerdem in der Kopfzeile von PNG/PDF, in der PDF-Fußzeile und in den Datei-Metadaten.  
 The version is also shown in the PNG/PDF header, the PDF footer and the file metadata.
+
+---
+
+## Meldungen / Messages
+
+Nach dem Einlesen zeigt das Programm, wie viele Einträge gelesen wurden und was mit ihnen passiert ist. Probleme in einzelnen Zeilen werden als Hinweis mit Zeilennummern gemeldet, der Zeitstrahl wird trotzdem erstellt.  
+After reading, the program shows how many entries were read and what happened to them. Problems in single rows are reported as hints with row numbers; the timeline is still created.
+
+```
+Zeitstrahl v1.2
+Zeitstrahl.xlsx: 227 Einträge im Blatt 'Zeitstrahl_1'
+  220  angezeigt (davon 21 Zeitspannen)
+    5  ausgeblendet (Kategorie auf 'Nein')
+    2  ohne gültiges Datum (Spalte A)
+Hinweis: Datum in Spalte A fehlt oder wird nicht als Datum erkannt, Zeile übersprungen: Zeilen 57, 112
+Hinweis: Ende liegt nicht nach dem Start, keine Zeitspanne: Zeile 88
+```
+
+Hinweise gibt es u. a. für / Hints are given e.g. for:
+
+- Datum fehlt oder ist Text (Spalte A), keine Kategorie (G–I) / missing or text date, no category
+- Uhrzeit nicht erkannt (C, E) / time not recognized
+- Datum Ende nicht erkannt oder Ende vor dem Start (D, E) / end date not recognized or end before start
+- Ungültiger Wert in B2, unbekannte oder sehr helle Farbe, Kategorie fehlt im Blatt `Einstellungen` / invalid B2, unknown or very light color, category missing in `Einstellungen`
+
+Kann nichts erstellt werden (Datei nicht gefunden, keine `.xlsx`, Blatt fehlt, kein Ereignis im Zeitraum, keine Schreibrechte), erklärt eine Fehlermeldung den Grund.  
+If nothing can be created (file not found, not an `.xlsx`, sheet missing, no event in the date range, no write permission), an error message explains why.
 
 ---
 
@@ -80,9 +109,9 @@ Die Datei benötigt zwei Tabellenblätter / The file requires two sheets:
 |--------|--------|
 | A | Datum / Date |
 | B | Wochentag / Weekday (Formel, nur Anzeige / formula, display only) |
-| C | Uhrzeit / Time (optional) |
+| C | Uhrzeit / Time (optional, z. B. / e.g. `14:30`, `14.30`, `14 Uhr`) |
 | D | Datum Ende / End date (optional) |
-| E | Uhrzeit Ende / End time (optional — ohne Datum Ende gilt der Starttag / without end date the start day is used) |
+| E | Uhrzeit Ende / End time (optional, Formate wie C / same formats as C — ohne Datum Ende gilt der Starttag / without end date the start day is used) |
 | F | Quelle / Source |
 | G | Kategorie 1 / Category 1 |
 | H | Kategorie 2 / Category 2 (optional) |
@@ -107,7 +136,7 @@ Categories must be listed in `Einstellungen` column C. An event is shown if at l
 
 | Zelle / Cell | Inhalt / Content |
 |-------|--------|
-| B2 | Lücken stauchen ab (Std.) / Compress gaps from (hours), Standard / default `6` |
+| B2 | Lücken stauchen ab (Std., Zahl größer 0) / Compress gaps from (hours, number greater than 0), Standard / default `6` |
 | F2 / G2 | Startdatum / Startzeit — Start date / time (leer = alle / empty = all) |
 | H2 / I2 | Enddatum / Endzeit — End date / time (leer = alle; Enddatum ohne Zeit schließt den ganzen Tag ein / end date without time includes the whole day) |
 | J2 | Textgröße / Font size (`klein`, `normal`, `groß`) |

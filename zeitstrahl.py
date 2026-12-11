@@ -1,23 +1,33 @@
 """Zeitstrahl als vertikale Chronik aus einer Excel-Datei (PNG und/oder A4-PDF).
 
-Aufruf:  python zeitstrahl.py [Datei.xlsx]      (Standard: Zeitstrahl.xlsx)
+Aufruf:  python zeitstrahl.py [Datei.xlsx]      (Standard: Zeitstrahl.xlsx neben dem Programm)
          python zeitstrahl.py --version
+Ausgabe: Ordner "output" neben der Excel-Datei.
 """
-__version__ = "1.1"   # bei jeder neuen Version hier hochzählen (MAJOR.MINOR)
+__version__ = "1.2"   # bei jeder neuen Version hier hochzählen (MAJOR.MINOR)
 
+import errno
 import os
 import sys
+import traceback
+import warnings
+import zipfile
+from contextlib import contextmanager
 from datetime import datetime, timedelta, time as dtime
 
 import openpyxl
+from openpyxl.utils.exceptions import InvalidFileException
 import matplotlib
 matplotlib.use("Agg")  # dateibasiertes Backend, kein GUI nötig
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_agg import RendererAgg
 from matplotlib.backends.backend_pdf import PdfPages
-from matplotlib.colors import is_color_like
+from matplotlib.colors import is_color_like, to_rgb
 from matplotlib.font_manager import FontProperties, findfont
 from matplotlib.patches import FancyBboxPatch
+
+# openpyxl warnt bei jeder Datei mit Dropdowns; betrifft nur das Speichern, wir lesen nur
+warnings.filterwarnings("ignore", message="Data Validation extension", module="openpyxl")
 
 # Deutsche Farbnamen → Hex
 GERMAN_COLORS = {
@@ -90,8 +100,27 @@ LANES_FREI = 2                 # so viele Spuren passen zwischen Uhrzeit und Ach
 SEP_SPACE = 0.12               # zusätzlicher Abstand nach dem Block "ohne Uhrzeit"
 
 TEXTGROESSE = {"klein": 0.9, "normal": 1.0, "groß": 1.12, "gross": 1.12}
+LUECKE_STANDARD = 6.0          # Stunden, wenn B2 leer oder ungültig
+HELL_GRENZE = 0.92             # Helligkeit, ab der ein Punkt auf Weiß kaum zu sehen ist
+MAX_ZEILEN_HINWEIS = 10        # so viele Zeilennummern je Hinweis, danach "+N weitere"
+
+EXCEL_ENDUNGEN = (".xlsx", ".xlsm", ".xltx", ".xltm")
+
+# Zusammenfassung nach dem Einlesen: Zähler → Text (Reihenfolge = Ausgabe)
+ZAEHLER = {
+    "angezeigt": "angezeigt",
+    "ausserhalb": "außerhalb des Zeitraums (Einstellungen F2–I2)",
+    "ausgeblendet": "ausgeblendet (Kategorie auf 'Nein')",
+    "unbekannt": "Kategorie fehlt im Blatt 'Einstellungen'",
+    "ohne_kat": "ohne Kategorie",
+    "ohne_datum": "ohne gültiges Datum (Spalte A)",
+}
 
 PROGRAMM = f"Zeitstrahl v{__version__}"
+
+
+class Abbruch(Exception):
+    """Fehler mit verständlicher Meldung für den Nutzer: wird ohne Traceback ausgegeben."""
 
 
 def _pick_font():
@@ -107,6 +136,7 @@ def _pick_font():
 FONT = _pick_font()
 plt.rcParams["font.family"] = [FONT, "DejaVu Sans"]
 plt.rcParams["pdf.fonttype"] = 42  # echte Schrift im PDF (durchsuchbar)
+plt.rcParams["text.parse_math"] = False  # "$" im Text wörtlich nehmen, nicht als Formel setzen
 
 
 # ---------------------------------------------------------------- Excel lesen
@@ -121,14 +151,25 @@ def resolve_color(raw):
 
 
 def _parse_time(val):
+    """Uhrzeit aus einer Zelle: Excel-Uhrzeit, Tagesbruchteil (0,5 = 12:00) oder Text wie
+    14:30, 14.30, 14 Uhr. None, wenn leer oder nicht erkannt."""
     if val is None:
         return None
     if isinstance(val, datetime):
         return val.time()
     if isinstance(val, dtime):
         return val
-    s = str(val).strip()
-    for fmt in ("%H:%M", "%H:%M:%S"):
+    if isinstance(val, timedelta):  # Zellformat [h]:mm
+        val = val.total_seconds() / 86400
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if not 0 <= val < 1:
+            return None
+        sec = min(round(val * 86400), 86399)
+        return dtime(sec // 3600, sec % 3600 // 60, sec % 60)
+    s = str(val).strip().lower()
+    if s.endswith("uhr"):
+        s = s[:-3].strip()
+    for fmt in ("%H:%M", "%H:%M:%S", "%H.%M", "%H"):
         try:
             return datetime.strptime(s, fmt).time()
         except ValueError:
@@ -155,10 +196,97 @@ def _clean(val):
     return " ".join(str(val).split()) if val is not None else ""
 
 
+def _nicht_leer(val):
+    # Leere Texte und reine Leerzeichen wie leere Zellen behandeln
+    return val if _clean(val) else None
+
+
+def _ist_hell(color):
+    r, g, b = to_rgb(color)
+    return 0.299 * r + 0.587 * g + 0.114 * b >= HELL_GRENZE
+
+
+def _lade_arbeitsmappe(path):
+    """Öffnet die Excel-Datei und prüft die Blätter; bei Problemen Abbruch mit Erklärung."""
+    voll = os.path.abspath(path)
+    if not os.path.isfile(voll):
+        raise Abbruch(f"Excel-Datei nicht gefunden: {voll}\n"
+                      "Die Datei in diesen Ordner legen oder den Pfad angeben, z. B.: "
+                      'zeitstrahl.exe "C:\\Ordner\\MeineDatei.xlsx"')
+    endung = os.path.splitext(voll)[1].lower()
+    if endung == ".xls":
+        raise Abbruch(f"Das alte Excel-Format .xls wird nicht unterstützt: {voll}\n"
+                      "In Excel öffnen und über 'Datei > Speichern unter' als 'Excel-Arbeitsmappe (*.xlsx)' speichern.")
+    if endung not in EXCEL_ENDUNGEN:
+        raise Abbruch(f"Keine Excel-Datei im Format .xlsx: {voll}")
+    try:
+        wb = openpyxl.load_workbook(voll, data_only=True)
+    except PermissionError:
+        raise Abbruch(f"Excel-Datei kann nicht gelesen werden (keine Berechtigung oder gesperrt): {voll}") from None
+    except (zipfile.BadZipFile, InvalidFileException, KeyError):
+        raise Abbruch(f"Excel-Datei ist beschädigt oder keine gültige .xlsx-Datei: {voll}") from None
+    except OSError as ex:
+        raise Abbruch(f"Excel-Datei kann nicht gelesen werden: {voll}\n{ex.strerror or ex}") from None
+
+    fehlend = [f"'{n}'" for n in ("Zeitstrahl_1", "Einstellungen") if n not in wb.sheetnames]
+    if fehlend:
+        was = f"Blatt {fehlend[0]} fehlt" if len(fehlend) == 1 else f"Blätter {' und '.join(fehlend)} fehlen"
+        raise Abbruch(f"{was} in {os.path.basename(voll)}.\n"
+                      f"Vorhandene Blätter: {', '.join(repr(n) for n in wb.sheetnames)}")
+    return wb
+
+
+def _luecke_stunden(raw, hinweis):
+    """B2 'Lücken stauchen ab' in Stunden. Leer → Standard; ungültig oder ≤ 0 → Standard mit Hinweis."""
+    if not _clean(raw):
+        return LUECKE_STANDARD
+    try:
+        stunden = float(str(raw).replace(",", "."))
+    except ValueError:
+        stunden = None
+    if stunden is None or not stunden > 0:  # "not > 0" fängt auch NaN ab
+        hinweis(f"'Lücken stauchen ab' (Einstellungen B2) = '{_clean(raw)}' ist keine Zahl größer 0, "
+                f"es gilt der Standard von {LUECKE_STANDARD:g} Std.")
+        return LUECKE_STANDARD
+    return stunden
+
+
+def _zeitspanne(datum, dt, d_end, t_end, hinweis):
+    """Ende eines Ereignisses aus Spalte D/E → (Ende oder None, Ende mit Uhrzeit?)."""
+    if t_end is not None and _parse_time(t_end) is None:
+        hinweis("Uhrzeit Ende (Spalte E) nicht erkannt, wird ignoriert")
+        t_end = None
+    if d_end is None and t_end is None:
+        return None, False
+    if d_end is not None and not isinstance(d_end, datetime):
+        hinweis("Datum Ende (Spalte D) nicht erkannt, keine Zeitspanne")
+        return None, False
+    implizit = d_end is None  # nur Uhrzeit Ende: gilt für den Starttag
+    end_has_time = t_end is not None
+    end = parse_cell_datetime(d_end or datum, t_end)
+    if not end_has_time:
+        if end.date() == dt.date():
+            return None, False  # Ende am selben Tag ohne Uhrzeit: keine Zeitspanne
+        end = datetime.combine(end.date(), dtime(23, 59))  # Enddatum ohne Zeit → Ende des Tages
+    if end <= dt:
+        if not implizit:
+            hinweis("Ende liegt nicht nach dem Start, keine Zeitspanne")
+            return None, False
+        end += timedelta(days=1)  # nur Uhrzeit Ende, früher als der Start → über Mitternacht
+    return end, end_has_time
+
+
 def load_excel(path):
-    wb = openpyxl.load_workbook(path, data_only=True)
+    wb = _lade_arbeitsmappe(path)
     ws = wb["Zeitstrahl_1"]
     cfg = wb["Einstellungen"]
+
+    hinweise = {}  # Hinweistext → Zeilennummern (leer bei Hinweisen ohne Zeilenbezug)
+
+    def hinweis(text, zeile=None):
+        nummern = hinweise.setdefault(text, [])
+        if zeile is not None:
+            nummern.append(zeile)
 
     # Kategorien: Name → Farbe, sichtbar ja/nein (Reihenfolge = Legende)
     colors, visible, bad_colors = {}, set(), []
@@ -174,15 +302,10 @@ def load_excel(path):
         if not _ist_nein(row[CFG_KAT_ANZEIGEN]):
             visible.add(name)
     if bad_colors:
-        print("Hinweis: Unbekannte Farbe im Blatt 'Einstellungen' (wird grau dargestellt): "
-              + ", ".join(bad_colors))
+        hinweis("Unbekannte Farbe im Blatt 'Einstellungen' (wird grau dargestellt): " + ", ".join(bad_colors))
 
-    try:
-        gap_hours = float(str(cfg[CFG_LUECKE].value).replace(",", "."))
-    except (TypeError, ValueError):
-        gap_hours = 6.0
     settings = {
-        "gap_hours": gap_hours,
+        "gap_hours": _luecke_stunden(cfg[CFG_LUECKE].value, hinweis),
         "start": parse_cell_datetime(cfg[CFG_START_DATUM].value, cfg[CFG_START_ZEIT].value),
         "end": parse_cell_datetime(cfg[CFG_ENDE_DATUM].value, cfg[CFG_ENDE_ZEIT].value),
         "scale": TEXTGROESSE.get(_clean(cfg[CFG_TEXTGROESSE].value).lower(), 1.0),
@@ -194,10 +317,16 @@ def load_excel(path):
         settings["end"] += timedelta(days=1) - timedelta(seconds=1)
 
     events, undefiniert = [], set()
-    for row in ws.iter_rows(min_row=2, values_only=True):
+    sichtbar = []  # Zeitpunkte aller sichtbaren Ereignisse, auch außerhalb des Zeitraums
+    zaehler = dict.fromkeys(ZAEHLER, 0)
+    for nr, row in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
         row = list(row) + [None] * (N_COLS - len(row))
+        if not any(_clean(row[c]) for c in (COL_QUELLE, COL_TEXT1, COL_TEXT2, *COL_KATEGORIEN)):
+            continue  # leere Zeile, auch wenn nur das Datum vorbefüllt ist
         datum = row[COL_DATUM]
         if not isinstance(datum, datetime):
+            zaehler["ohne_datum"] += 1
+            hinweis("Datum in Spalte A fehlt oder wird nicht als Datum erkannt, Zeile übersprungen", nr)
             continue
 
         # Kategorien aus bis zu 3 Spalten; "A+B" in einer Zelle wird ebenfalls getrennt
@@ -210,31 +339,32 @@ def load_excel(path):
         undefiniert.update(n for n in names if n not in colors)
         cats = [n for n in names if n in visible]
         if not cats:
+            if not names:
+                zaehler["ohne_kat"] += 1
+                hinweis("Keine Kategorie (Spalten G–I), Zeile nicht angezeigt", nr)
+            elif any(n in colors for n in names):
+                zaehler["ausgeblendet"] += 1
+            else:
+                zaehler["unbekannt"] += 1
             continue
 
         dt = parse_cell_datetime(datum, row[COL_UHRZEIT])
+        sichtbar.append(dt)
         if settings["start"] and dt < settings["start"] or settings["end"] and dt > settings["end"]:
+            zaehler["ausserhalb"] += 1
             continue
 
-        d_end, t_end = row[COL_DATUM_ENDE], row[COL_UHRZEIT_ENDE]
-        implizit = d_end is None and t_end is not None
-        if implizit:
-            d_end = datum
-        end_has_time = _parse_time(t_end) is not None
-        end = parse_cell_datetime(d_end, t_end)
-        if end is not None and not end_has_time:
-            if end.date() == dt.date():
-                end = None  # Ende am selben Tag ohne Uhrzeit: keine Zeitspanne
-            else:
-                end = datetime.combine(end.date(), dtime(23, 59))  # Enddatum ohne Zeit → Ende des Tages
-        if end is not None and end <= dt:
-            end = end + timedelta(days=1) if implizit else None  # nur Uhrzeit Ende → über Mitternacht
+        has_time = _parse_time(row[COL_UHRZEIT]) is not None
+        if _clean(row[COL_UHRZEIT]) and not has_time:
+            hinweis("Uhrzeit (Spalte C) nicht erkannt, als 'ohne Zeitangabe' dargestellt", nr)
+        end, end_has_time = _zeitspanne(datum, dt, _nicht_leer(row[COL_DATUM_ENDE]),
+                                        _nicht_leer(row[COL_UHRZEIT_ENDE]), lambda text: hinweis(text, nr))
 
         events.append({
             "dt": dt,
             "end": end,
             "end_has_time": end_has_time,
-            "has_time": _parse_time(row[COL_UHRZEIT]) is not None,
+            "has_time": has_time,
             "cats": cats,
             "text": _clean(row[COL_TEXT1]),
             "text2": _clean(row[COL_TEXT2]),
@@ -243,10 +373,84 @@ def load_excel(path):
         })
 
     if undefiniert:
-        print("Hinweis: Kategorien ohne Eintrag im Blatt 'Einstellungen' (werden nicht angezeigt): "
-              + ", ".join(sorted(undefiniert)))
+        hinweis("Kategorien ohne Eintrag im Blatt 'Einstellungen' (werden nicht angezeigt): "
+                + ", ".join(sorted(undefiniert)))
+    used = {c for e in events for c in e["cats"]}
+    hell = [c for c in colors if c in used and _ist_hell(colors[c])]
+    if hell:
+        hinweis("Farbe auf weißem Hintergrund kaum sichtbar (Blatt 'Einstellungen', Spalte D): " + ", ".join(hell))
+
     events.sort(key=lambda e: e["dt"])
-    return events, colors, settings
+    zaehler["angezeigt"] = len(events)
+    stats = {"zaehler": zaehler, "sichtbar": sichtbar, "hinweise": hinweise}
+    return events, colors, settings, stats
+
+
+def zusammenfassung(stats, events, dateiname):
+    """Konsolenzeilen: wie viele Einträge gelesen wurden und was mit ihnen passiert ist."""
+    z = stats["zaehler"]
+    gesamt = sum(z.values())
+    breite = len(str(gesamt))
+    zeilen = [f"{dateiname}: {gesamt} {'Eintrag' if gesamt == 1 else 'Einträge'} im Blatt 'Zeitstrahl_1'"]
+    for key, text in ZAEHLER.items():
+        if key == "angezeigt":
+            n_spannen = sum(1 for e in events if e["end"])
+            if n_spannen:
+                text += f" (davon {n_spannen} Zeitspanne{'n' if n_spannen != 1 else ''})"
+        elif not z[key]:
+            continue
+        zeilen.append(f"  {z[key]:>{breite}}  {text}")
+    return zeilen
+
+
+def hinweise_text(hinweise):
+    """Konsolenzeilen für die gesammelten Hinweise, Zeilennummern je Art gebündelt."""
+    zeilen = []
+    for text, nummern in hinweise.items():
+        if nummern:
+            liste = ", ".join(map(str, nummern[:MAX_ZEILEN_HINWEIS]))
+            if len(nummern) > MAX_ZEILEN_HINWEIS:
+                liste += f" … (+{len(nummern) - MAX_ZEILEN_HINWEIS} weitere)"
+            text += f": {'Zeile' if len(nummern) == 1 else 'Zeilen'} {liste}"
+        zeilen.append(f"Hinweis: {text}")
+    return zeilen
+
+
+def _fmt_grenze(dt):
+    # Ohne eigene Uhrzeit (00:00 bzw. ganzer Tag bis 23:59:59) nur das Datum zeigen
+    return dt.strftime("%d.%m.%Y" if dt.time() in (dtime(0, 0), dtime(23, 59, 59)) else "%d.%m.%Y %H:%M")
+
+
+def keine_ereignisse_grund(stats, settings):
+    """Erklärt, warum nach dem Einlesen kein Ereignis übrig bleibt."""
+    z = stats["zaehler"]
+    gesamt = sum(z.values())
+    if not gesamt:
+        return "Im Blatt 'Zeitstrahl_1' ist ab Zeile 2 nichts eingetragen."
+    if z["ohne_datum"] == gesamt:
+        return "Kein Eintrag hat in Spalte A ein gültiges Datum."
+    sichtbar = stats["sichtbar"]
+    if not sichtbar:
+        return ("Kein Eintrag hat eine sichtbare Kategorie.\n"
+                "Kategorien im Blatt 'Einstellungen' prüfen (Spalte C: Name, Spalte E: Anzeigen = Ja).")
+    start, end = settings["start"], settings["end"]
+    if start and end and start > end:
+        return (f"Das Startdatum ({_fmt_grenze(start)}) liegt nach dem Enddatum ({_fmt_grenze(end)}).\n"
+                "Blatt 'Einstellungen', Zellen F2–I2 prüfen.")
+    if start and end:
+        zeitraum = f"{_fmt_grenze(start)} – {_fmt_grenze(end)}"
+    elif start:
+        zeitraum = f"ab {_fmt_grenze(start)}"
+    else:
+        zeitraum = f"bis {_fmt_grenze(end)}"
+    zeilen = [f"Eingestellter Zeitraum (Blatt 'Einstellungen', F2–I2): {zeitraum}",
+              f"Darin liegt kein Ereignis. Alle Ereignisse: {min(sichtbar):%d.%m.%Y} – {max(sichtbar):%d.%m.%Y}"]
+    davor = max((d for d in sichtbar if start and d < start), default=None)
+    danach = min((d for d in sichtbar if end and d > end), default=None)
+    if davor and danach:  # Zeitraum liegt mitten in einer Lücke
+        zeilen.append(f"Nächste Ereignisse: davor am {_fmt_grenze(davor)}, danach am {_fmt_grenze(danach)}")
+    zeilen.append("Zeitraum anpassen oder F2–I2 leeren, dann werden alle Ereignisse angezeigt.")
+    return "\n".join(zeilen)
 
 
 # ---------------------------------------------------------------- Text messen / umbrechen
@@ -679,26 +883,97 @@ def save_pdf(events, colors, settings, path):
     return len(pages)
 
 
+def _eigenes_fenster():
+    """True, wenn die exe per Doppelklick läuft: Das Konsolenfenster gehört dann nur ihr und
+    ginge am Ende sofort zu. Aus cmd/PowerShell gestartet hängt die Shell mit an der Konsole."""
+    if not getattr(sys, "frozen", False) or os.name != "nt":
+        return False
+    try:
+        import ctypes
+        ids = (ctypes.c_uint * 16)()
+        n = ctypes.windll.kernel32.GetConsoleProcessList(ids, len(ids))
+    except Exception:
+        return True
+    return n <= 2  # exe (--onefile) = Starter + Programm; gemessen: Doppelklick 2, aus einer Shell 4–5
+
+
+def _warten_auf_enter():
+    try:
+        input("\nEnter drücken zum Schließen …")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
 def main():
+    code = 0
+    try:
+        run()
+    except Abbruch as ex:
+        print(f"\nFehler: {ex}")
+        code = 1
+    except KeyboardInterrupt:
+        print("\nAbgebrochen.")
+        sys.exit(1)  # bewusst beendet: nicht noch auf Enter warten
+    except Exception:
+        print("\nUnerwarteter Fehler – technische Details:\n")
+        traceback.print_exc(file=sys.stdout)
+        code = 1
+    if _eigenes_fenster():
+        _warten_auf_enter()
+    sys.exit(code)
+
+
+def _programmordner():
+    # exe: Ordner der exe selbst (nicht der temporäre Entpack-Ordner); Skript: Ordner der .py
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+@contextmanager
+def _schreiben(pfad):
+    """Schreibfehler (keine Rechte, gesperrt, Datenträger voll) als verständliche Meldung."""
+    try:
+        yield
+    except PermissionError:
+        raise Abbruch(f"Keine Berechtigung zum Schreiben: {pfad}\n"
+                      "Die Excel-Datei in einen Ordner legen, in dem gespeichert werden darf "
+                      "(z. B. unter Dokumente), und von dort starten.") from None
+    except OSError as ex:
+        if ex.errno != errno.ENOSPC:
+            raise
+        raise Abbruch(f"Datenträger voll, nicht gespeichert: {pfad}") from None
+
+
+def run():
     print(PROGRAMM)
     if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-v", "-V"):
         return
-    path = sys.argv[1] if len(sys.argv) > 1 else "Zeitstrahl.xlsx"
-    events, colors, settings = load_excel(path)
+    # Angegebener Pfad zählt ab dem aktuellen Ordner, ohne Angabe liegt die Datei neben dem Programm
+    if len(sys.argv) > 1:
+        path = os.path.abspath(sys.argv[1])
+    else:
+        path = os.path.join(_programmordner(), "Zeitstrahl.xlsx")
+    events, colors, settings, stats = load_excel(path)
+    for zeile in zusammenfassung(stats, events, os.path.basename(path)) + hinweise_text(stats["hinweise"]):
+        print(zeile)
     if not events:
-        print("Keine Ereignisse gefunden (Zeitraum und Kategorien in 'Einstellungen' prüfen).")
-        sys.exit(1)
-    print(f"{len(events)} Ereignisse geladen, {sum(1 for e in events if e['end'])} Zeitspannen")
+        raise Abbruch("Keine Ereignisse gefunden.\n" + keine_ereignisse_grund(stats, settings))
 
-    os.makedirs("output", exist_ok=True)
-    base = os.path.join("output", f"{datetime.now():%Y%m%d_%H%M%S}_Zeitstrahl")
+    # Ausgabe in "output" neben der Excel-Datei, unabhängig davon, von wo das Programm gestartet wurde
+    ordner = os.path.join(os.path.dirname(path), "output")
+    with _schreiben(ordner):
+        os.makedirs(ordner, exist_ok=True)
+    base = os.path.join(ordner, f"{datetime.now():%Y%m%d_%H%M%S}_Zeitstrahl")
     fmt = settings["file_format"]
     beide = {"beide", "beides"}
     if fmt in {"png"} | beide:
-        save_png(events, colors, settings, f"{base}.png")
+        with _schreiben(f"{base}.png"):
+            save_png(events, colors, settings, f"{base}.png")
         print(f"PNG gespeichert: {base}.png")
     if fmt in {"pdf"} | beide:
-        n = save_pdf(events, colors, settings, f"{base}.pdf")
+        with _schreiben(f"{base}.pdf"):
+            n = save_pdf(events, colors, settings, f"{base}.pdf")
         print(f"PDF gespeichert: {base}.pdf ({n} Seiten)")
 
 
